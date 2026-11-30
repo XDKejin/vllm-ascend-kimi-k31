@@ -24,6 +24,7 @@ from vllm_ascend.ascend_forward_context import (
 from vllm_ascend.attention.attention_v1 import AscendKimiK31GQADraftAttentionImpl
 from vllm_ascend.attention.context_parallel.common_cp import is_pcp_decode_sharding_enabled
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_dcp_size, uses_kimi_gqa_draft
+from vllm_ascend.models.kimi_k3.swa_cache import uses_kimi_swa_cache
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 from vllm_ascend.worker.v2.moe_utils import (
     V2MoEPhaseMetadata,
@@ -357,6 +358,12 @@ def initialize_kv_cache(
         for tensor in (cache if isinstance(cache, (tuple, list)) else (cache,))
         if tensor is not None and tensor.device == self.device
     ]
+    if uses_kimi_swa_cache(self.kv_cache_config.kv_cache_groups):
+        from vllm_ascend.worker.v2.attn_utils import kimi_swa_page_views
+
+        # Component views from different groups overlap at the same ID. CoW
+        # must snapshot/copy the whole page once, including KDA state bytes.
+        self.kv_caches = kimi_swa_page_views(self.kv_cache_config, kv_caches_dict)
     if is_profiling:
         self.kv_connector = upstream.NO_OP_KV_CONNECTOR
     else:

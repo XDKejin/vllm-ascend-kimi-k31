@@ -314,8 +314,10 @@ class TestKimiGqaUnification(unittest.TestCase):
                     self.assertEqual(convert(cfg, specs, ["draft"])["draft"].block_size, 128)
         cfg = config()
         cfg.kv_transfer_config = NS(get_from_extra_config=lambda key, default: 384)
-        self.assertEqual(convert(cfg, {"draft": SlidingSpec(sliding_window=512)}, ["draft"])["draft"].block_size, 384)
+        self.assertEqual(convert(cfg, {"draft": SlidingSpec(sliding_window=512)}, ["draft"])["draft"].block_size, 128)
         cfg.kv_transfer_config.get_from_extra_config = lambda key, default: 129
+        self.assertEqual(convert(cfg, {"draft": SlidingSpec(sliding_window=512)}, ["draft"])["draft"].block_size, 128)
+        cfg.cache_config.block_size = 129
         with self.assertRaises(ValueError):
             convert(cfg, {"draft": SlidingSpec(sliding_window=512)}, ["draft"])
 
@@ -391,7 +393,7 @@ class TestKimiGqaUnification(unittest.TestCase):
         self.assertEqual(plan.kv_cache_tensors[0].offset, 0)
         self.assertEqual(plan.kv_cache_groups, groups)
 
-    def test_k31_keeps_paired_planner_and_k3_splits_draft_before_target_grouping(self):
+    def test_k3_and_k31_share_v2_swa_planner_and_keep_legacy_routing(self):
         ns = self.planner()
         seen = []
 
@@ -400,6 +402,7 @@ class TestKimiGqaUnification(unittest.TestCase):
             return [Group(list(specs), Uniform(specs))]
 
         ns.update(
+            kimi_swa_cache_groups=lambda cfg, specs: "shared SWA planner",
             paired_sfa_cache_groups=lambda cfg, specs: "baseline paired planner",
             _orig_get_kv_cache_groups=target_groups,
         )
@@ -409,10 +412,13 @@ class TestKimiGqaUnification(unittest.TestCase):
             ns,
         )
         specs = {"target": FullSpec(1664), "draft": DraftSliding()}
-        k31 = ns["_get_glm5_next_kv_cache_groups"](config("kimi_k31"), specs)
+        route = ns["_get_glm5_next_kv_cache_groups"]
+        self.assertEqual(route(config("kimi_k31"), specs), "shared SWA planner")
+        self.assertEqual(route(config("kimi_k3"), specs), "shared SWA planner")
+        k31 = route(config("kimi_k31", v2=False), specs)
         self.assertEqual(k31, "baseline paired planner")
         self.assertEqual(seen, [])
-        cfg = config()
+        cfg = config(v2=False)
         cfg.scheduler_config = NS(disable_hybrid_kv_cache_manager=False)
         groups = ns["_get_glm5_next_kv_cache_groups"](cfg, specs)
         self.assertEqual(seen, [{"target"}])

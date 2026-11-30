@@ -57,6 +57,13 @@ from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_max_memory,
     paired_sfa_pool_bytes,
 )
+from vllm_ascend.models.kimi_k3.swa_cache import (
+    kimi_swa_cache_config,
+    kimi_swa_cache_groups,
+    kimi_swa_max_memory,
+    kimi_swa_pool_bytes,
+    uses_kimi_swa_cache,
+)
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant import cache as tq_cache
 
@@ -609,6 +616,8 @@ def _ascend_pool_bytes_per_block(kv_cache_groups: list[KVCacheGroupSpec]) -> int
     layout, so using the upstream value changes ``num_blocks`` during the
     re-plan and leaves ranks inconsistent.
     """
+    if uses_kimi_swa_cache(kv_cache_groups):
+        return kimi_swa_pool_bytes(kv_cache_groups)
     if _uses_paired_sfa_groups(kv_cache_groups):
         return paired_sfa_pool_bytes(kv_cache_groups)
     if any(is_kimi_gqa_draft_spec(group.kv_cache_spec) for group in kv_cache_groups):
@@ -631,6 +640,8 @@ def _ascend_max_memory_usage_bytes_from_groups(
     kv_cache_groups: list[KVCacheGroupSpec],
 ) -> int:
     """Account for the actual backing allocations in hybrid models."""
+    if uses_kimi_swa_cache(kv_cache_groups):
+        return kimi_swa_max_memory(vllm_config, kv_cache_groups)
     if getattr(vllm_config.model_config.hf_config, "model_type", None) == "kimi_k31":
         return paired_sfa_max_memory(vllm_config, kv_cache_groups)
     if any(is_kimi_gqa_draft_spec(group.kv_cache_spec) for group in kv_cache_groups):
@@ -680,6 +691,10 @@ def _get_glm5_next_kv_cache_groups(
     vllm_config: VllmConfig,
     kv_cache_spec: dict[str, KVCacheSpec],
 ) -> list[KVCacheGroupSpec]:
+    if getattr(vllm_config, "use_v2_model_runner", False) and any(
+        isinstance(spec, AscendGQADraftSlidingWindowSpec) for spec in kv_cache_spec.values()
+    ):
+        return kimi_swa_cache_groups(vllm_config, kv_cache_spec)
     if getattr(vllm_config.model_config.hf_config, "model_type", None) == "kimi_k31":
         return paired_sfa_cache_groups(vllm_config, kv_cache_spec)
     draft = {name: spec for name, spec in kv_cache_spec.items() if is_kimi_gqa_draft_spec(spec)}
@@ -714,10 +729,10 @@ def _ascend_get_kv_cache_config_from_groups(
     ``copy.deepcopy`` in ``generate_scheduler_kv_cache_config`` and is
     dropped by worker pickle IPC, which never reads it.
     """
-    if getattr(vllm_config.model_config.hf_config, "model_type", None) == "kimi_k31":
-        kv_cache_config = paired_sfa_cache_config(
-            vllm_config, kv_cache_groups, available_memory, num_blocks_per_group=num_blocks_per_group
-        )
+    if uses_kimi_swa_cache(kv_cache_groups):
+        kv_cache_config = kimi_swa_cache_config(vllm_config, kv_cache_groups, available_memory)
+    elif getattr(vllm_config.model_config.hf_config, "model_type", None) == "kimi_k31":
+        kv_cache_config = paired_sfa_cache_config(vllm_config, kv_cache_groups, available_memory)
     elif any(is_kimi_gqa_draft_spec(group.kv_cache_spec) for group in kv_cache_groups):
         kv_cache_config = kimi_gqa_cache_config(
             vllm_config, kv_cache_groups, available_memory, _orig_get_kv_cache_config_from_groups

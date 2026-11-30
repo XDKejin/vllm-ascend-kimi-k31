@@ -41,11 +41,9 @@ def make_kimi_cache_groups(
 
     Callers validate roles and geometry, and supply specs in layer order with
     target attention first for scheduler conversion. The recurrent slot budget
-    is explicit: K3 uses target plus draft pages, whereas K3.1 overlays only
-    target MLA pages, excluding both indexer and draft storage.
-
-    K3 retains per-layer recurrent specs for its shared-tuple allocation;
-    K3.1 keeps native merged Mamba specs for its paired-page allocation.
+    is explicit: SWA uses the number of complete target MLA pages, excluding
+    indexer component names and independently owned draft groups. Legacy MLA
+    drafts can include their full-history pages in that budget.
     """
     full_history = UniformTypeKVCacheSpecs.from_specs(full_history_specs)
     if full_history is None:
