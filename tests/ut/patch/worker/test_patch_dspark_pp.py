@@ -65,10 +65,12 @@ def test_dspark_draft_partition_isolation(monkeypatch, legacy, pp_size, fail):
     assert "_should_share" not in vars(patch_dspark.dspark_utils)
 
 
-def test_kimi_k31_dcp8_loads_gqa_draft_with_its_own_parallel_config(monkeypatch):
+@pytest.mark.parametrize("use_v2", [False, True])
+def test_kimi_k31_dcp8_loads_gqa_draft_with_its_own_parallel_config(monkeypatch, use_v2):
     eplb_config = EPLBConfig(num_redundant_experts=8, communicator="torch_gloo")
     _mark_auto_selected(eplb_config)
     target_config = SimpleNamespace(
+        use_v2_model_runner=use_v2,
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=1,
             tensor_parallel_size=8,
@@ -107,12 +109,16 @@ def test_kimi_k31_dcp8_loads_gqa_draft_with_its_own_parallel_config(monkeypatch)
     monkeypatch.setattr(patch_dspark, "_original_load_dspark_model", load)
     with set_current_vllm_config(target_config):
         target_attention = patch_qwen3_dflash.qwen3_dflash.Attention()
-        assert target_attention.is_kimi_gqa_draft
-        assert not target_attention.align_kv_cache_with_mamba
+        if use_v2:
+            assert target_attention.is_kimi_gqa_draft
+            assert not target_attention.align_kv_cache_with_mamba
+        else:
+            assert not hasattr(target_attention, "is_kimi_gqa_draft")
+            assert not hasattr(target_attention, "align_kv_cache_with_mamba")
         assert not hasattr(target_attention, "attn_backend")
         draft_attention = patch_dspark._load_dspark_model_with_target_quant(object(), target_config)
         assert draft_attention.attn_backend is AscendKimiK31GQADraftAttentionBackend
-        assert draft_attention.is_kimi_gqa_draft
+        assert getattr(draft_attention, "is_kimi_gqa_draft", False) == use_v2
         assert get_current_vllm_config() is target_config
         assert target_config.parallel_config.decode_context_parallel_size == 8
         assert target_config.parallel_config.cp_kv_cache_interleave_size == 1664
