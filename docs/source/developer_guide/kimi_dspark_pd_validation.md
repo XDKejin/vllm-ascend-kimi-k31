@@ -164,3 +164,25 @@ language-model-only option, which skips vision tower weights and encoder
 profiling. Keep ReplaySSM and its existing post-profile weight release.
 No cache planner or weight-lifetime code changes are needed for this retry.
 This matrix does not validate multimodal inputs.
+
+### 2026-12-01: retain the decode template's profiling budget
+
+The text-only MLA retry (8f0c82a6d8c04980) initialized prefill with 126 blocks
+and 6521389056 registered bytes per rank. Decode passed encoder skipping but
+ran out of HBM in the 4096-token text dummy run, before the existing ND KDA
+projection release. Its model load footprint was 86.87 GiB per rank.
+
+Only expand the prefill token budget to 4096. Retain the site's 512-token
+decode budget, sufficient for four requests with verification widths three
+or seven. Long PD inputs are processed on prefill. Record both budgets in
+case.json. Cache planning and production weight lifetime remain unchanged.
+The retry must still pass graph capture, PD transfer and the complete request
+suite, including 100000-token input.
+
+The isolated full format.sh ci run at 6dfeedb2b completed with failures in
+existing Ruff formatting/E501, prohibited import re, two symbolic shape
+checks in csrc/torch_binding_meta.cpp, missing shellcheck and offline
+gitleaks setup. Codespell, typos, clang-format, markdownlint and actionlint
+passed. Formatter changes affected twelve files outside this iteration's
+changed files and were not applied to the serving checkout. The full log is
+/home/q00948745/start/validation_20261201/format_ci_latest.log.

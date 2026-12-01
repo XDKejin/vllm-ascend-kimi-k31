@@ -32,7 +32,10 @@ def prepare(template, output, name, submit):
             text = text.replace('"mla_cache_mode":"C8"', f'"mla_cache_mode":"{mode}"')
             text = text.replace('"mla_cache_mode":', '"enable_mega_kda_replayssm":true,"mla_cache_mode":')
             text = text.replace("--max-model-len 8192", "--max-model-len 132096")
-            text = text.replace("--max-num-batched-tokens 512", "--max-num-batched-tokens 4096")
+            # Long prompts are processed by P. Keep D's existing budget so
+            # profiling fits before its temporary ND projections are released.
+            if script == "prefill_container.sh":
+                text = text.replace("--max-num-batched-tokens 512", "--max-num-batched-tokens 4096")
             text = text.replace("--limit-mm-per-prompt '{\"vision_chunk\": 2}'", "--language-model-only")
             if mode == "C16":
                 text = text.replace("--block-size 1664", "--block-size 768")
@@ -59,6 +62,8 @@ def prepare(template, output, name, submit):
         "verify_tokens": width,
         "block_size": 768 if mode == "C16" else 1664,
         "language_model_only": True,
+        "prefill_token_budget": 4096,
+        "decode_token_budget": 512,
     }
     (folder / "case.json").write_text(json.dumps(config, indent=2) + "\n")
     for script in folder.glob("*.sh"):
