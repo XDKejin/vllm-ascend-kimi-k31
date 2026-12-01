@@ -356,3 +356,13 @@ development cache routes. Replace global reset with a unique cache_salt for
 each fresh reference request, using the supported completion protocol.
 Do not treat either interrupted control as an accuracy pass. Archive scripts
 and extension hashes at the start of each subsequent attempt.
+
+### 2026-12-01: recognize the installed metadata shape diagnostic
+
+Native K3.1 controls cfb9a0172daa4623/6a3cd6430dee46cf fail before loading
+weights: the installed ACLNN reports that metadata1024 must be2048 using
+Invalid_Argument_Tensor_Shape_Size(EZ0014). The probe only recognizes an
+older diagnostic with the same meaning. Accept the exact installed shape
+message as well, retaining the synchronous workspace API gate,1024-element
+alignment checks and propagation of all other failures. Test both error
+formats at2048/4096 and reject an invalid1280-element requirement.
