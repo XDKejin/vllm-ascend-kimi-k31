@@ -331,3 +331,20 @@ schema check confirms the required metadata_size parameter; retain the old
 binary until the running K3 test finishes. Record native-interface selection
 and accuracy in the subsequent K3.1 runs before attributing the discrepancy.
 Fresh-reference checks must also require success=true from cache reset.
+
+### 2026-12-01: reconcile shared-group PD prefix hits before admission
+
+K3 SWA job2c7442b52f3f4aa6 passes100k and both complete64-token target
+references, then fails repeat1665. The consumer sees a1664-token MLA-only
+local hit, but KDA/SWA do not share that hit. The DCP scheduler's larger
+alignment makes this a partial tail. An equally long remote hit is discarded,
+and the later hybrid reconciliation falls back to zero computed tokens.
+The resulting506-token D-side prefill reaches KDA after its ND weights were
+released. This is an admission error, not insufficient decode weights.
+
+For remote-prefill requests using the Kimi shared SWA planner, resolve the
+local prefix through get_computed_blocks before connector admission. Every
+group then agrees on the local boundary and Mooncake receives the correct
+positive external token count. Retain the upstream lookup for other requests.
+Standalone regressions replay K3/K3.1 blocks1664/768/896 and DCP4/8, plus
+producer/local/non-shared exclusions. Rerun the full real cache-reuse suite.
