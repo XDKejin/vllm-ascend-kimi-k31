@@ -119,7 +119,8 @@ def main():
         reference = []
         for index in range(len(expected[length])):
             if args.reset_reference_cache:
-                post(args.prefill + "/reset_prefix_cache", {})
+                reset = post(args.prefill + "/reset_prefix_cache", {})
+                assert reset.get("success"), f"P prefix cache reset failed: {reset}"
             token = complete(args.prefill, reference_prompt, f"target_only_{length}_{index:02d}", output, max_tokens=1)
             reference.extend(token)
             reference_prompt.extend(token)

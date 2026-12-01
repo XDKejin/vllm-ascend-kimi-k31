@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 
 class TestKimiPDValidation(unittest.TestCase):
-    def run_validation(self, corrupt_reference=False, reset_reference=False):
+    def run_validation(self, corrupt_reference=False, reset_reference=False, reset_success=True):
         source = Path(__file__).resolve().parents[2] / "examples/disaggregated_prefill_v1/validate_kimi_dspark_pd.py"
         spec = importlib.util.spec_from_file_location("pd_validation", source)
         module = importlib.util.module_from_spec(spec)
@@ -40,7 +40,7 @@ class TestKimiPDValidation(unittest.TestCase):
                 argv.append("--reset-reference-cache")
             with (
                 patch("sys.argv", argv),
-                patch.object(module, "post", return_value={"tokens": [1]}) as post,
+                patch.object(module, "post", return_value={"tokens": [1], "success": reset_success}) as post,
                 patch.object(module, "complete", side_effect=complete),
                 patch.object(module.urllib.request, "build_opener", return_value=opener),
             ):
@@ -69,6 +69,10 @@ class TestKimiPDValidation(unittest.TestCase):
 
     def test_fresh_prefill_reference_clears_prefix_cache(self):
         self.run_validation(reset_reference=True)
+
+    def test_failed_cache_reset_rejects_fresh_reference(self):
+        with self.assertRaisesRegex(AssertionError, "P prefix cache reset failed"):
+            self.run_validation(reset_reference=True, reset_success=False)
 
 
 if __name__ == "__main__":

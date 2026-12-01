@@ -321,3 +321,13 @@ reuse/concurrency checks after token differences, save the complete failure
 list in validation.json, then fail the job. An optional reference-cache reset
 allows checking fresh P prefill against prefix-cache reuse. Continue graph
 and eager controls with ReplaySSM enabled and K3.1 block768.
+
+K3 C8 MLA retry010e3b069ab24e43 passes the complete suite:100k, both full
+target references, prefix reuse and four concurrent/reordered requests.
+K3 SWA retry2c7442b52f3f4aa6 is running the same suite.
+
+Build the current C++ extension separately in extension_487a. Its CPU-load
+schema check confirms the required metadata_size parameter; retain the old
+binary until the running K3 test finishes. Record native-interface selection
+and accuracy in the subsequent K3.1 runs before attributing the discrepancy.
+Fresh-reference checks must also require success=true from cache reset.
