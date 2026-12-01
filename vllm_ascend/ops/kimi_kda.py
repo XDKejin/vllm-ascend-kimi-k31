@@ -757,7 +757,7 @@ class AscendKimiK3DeltaAttention(KimiK3DeltaAttention):
             # Padding rows must not touch the shared null page either. Make
             # those rows a commit no-op without changing MegaKDA's graph batch.
             first = getattr(metadata, "mega_first_verify", None)
-            if metadata.num_spec_decodes and first is not None and first.numel() >= live:
+            if first is not None and first.numel() >= live:
                 skip = (first[:live] > 0) | (commit_state_indices <= NULL_BLOCK_ID)
                 accepted = torch.where(skip, torch.zeros_like(accepted), accepted)
             cached = (batch, live, full_state_indices, commit_state_indices, accepted)

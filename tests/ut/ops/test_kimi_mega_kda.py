@@ -303,6 +303,53 @@ def test_replay_commit_passes_only_the_live_requests(runtime):
     assert call["num_accepted_tokens"].tolist() == [2, 2]
 
 
+def test_replay_commit_skips_first_ordinary_decode_and_null_rows(runtime):
+    layer = _replay_layer(runtime)
+    metadata = _metadata(spec_len=1)
+    metadata.num_spec_decodes = 0
+    metadata.num_decodes = 2
+    metadata.non_spec_state_indices_tensor = torch.tensor([1, 9, 0, 0], dtype=torch.int32)
+    metadata.mega_first_verify = torch.tensor([1, 0, 0, 0], dtype=torch.int32)
+    runtime["get_forward_context"].return_value = SimpleNamespace(attn_metadata={layer.prefix: metadata})
+
+    layer._prepare_mega_replayssm()
+    assert layer._commit_operator.call_args.kwargs["num_accepted_tokens"].tolist() == [0, 1, 0, 0]
+    metadata._mega_replay_inputs = None
+    metadata.mega_first_verify.zero_()
+    layer._prepare_mega_replayssm()
+    assert layer._commit_operator.call_args.kwargs["num_accepted_tokens"].tolist() == [1, 1, 0, 0]
+
+
+@pytest.mark.parametrize("has_speculative_model", [False, True])
+def test_ordinary_decode_request_history_resets_after_pd_load(runtime, has_speculative_model):
+    runtime["AscendMegaKDAMambaHybridAttnMetadata"] = SimpleNamespace
+    _definitions(
+        "vllm_ascend/worker/v2/model_states/mamba_hybrid.py",
+        {"AscendMambaHybridModelState"},
+        runtime,
+        methods={"_with_mega_request_history"},
+        bases="object",
+    )
+    state = runtime["AscendMambaHybridModelState"]()
+    state.vllm_config = SimpleNamespace(
+        additional_config={"enable_mega_kda_replayssm": True},
+        speculative_config=object() if has_speculative_model else None,
+    )
+    state._mega_request_tracker = runtime["MegaKDAFirstVerifyTracker"](5, torch.device("cpu"))
+    batch = SimpleNamespace(
+        num_reqs=1, seq_lens=torch.tensor([11]), query_start_loc=torch.tensor([0, 1]), idx_mapping=torch.tensor([0])
+    )
+    metadata = SimpleNamespace(
+        num_decode_draft_tokens_cpu=None, is_prefilling=torch.tensor([False]), num_accepted_tokens=None
+    )
+    expected_first = int(not has_speculative_model)
+    assert state._with_mega_request_history(batch, metadata, False).mega_first_verify.tolist() == [expected_first]
+    batch.seq_lens += 1
+    assert state._with_mega_request_history(batch, metadata, False).mega_first_verify.tolist() == [0]
+    state._mega_request_tracker.context[1] = -1
+    assert state._with_mega_request_history(batch, metadata, False).mega_first_verify.tolist() == [expected_first]
+
+
 def test_replay_inputs_are_prepared_once_per_metadata(runtime, monkeypatch):
     layer = _replay_layer(runtime)
     metadata = _metadata()
@@ -572,6 +619,56 @@ def test_normal_decode_uses_one_accepted_token(runtime):
     plan, _ = _plan(runtime, layer, metadata)
     assert plan is not None and plan.spec_len == 1
     assert plan.conv_num_accepted_tokens.tolist() == plan.num_accepted_tokens.tolist() == [1] * 4
+
+
+def test_builder_preserves_first_ordinary_decode_flags_with_graph_padding(runtime):
+    class BaseBuilder:
+        def __init__(self, spec, names, config, device):
+            self.vllm_config = config
+            self.kv_cache_spec = spec
+            self.spec_sequence_indices = torch.arange(4)
+            self.use_full_cuda_graph = True
+            self.use_spec_decode = False
+            self.num_spec = 0
+
+        def build(self, *args):
+            return SimpleNamespace(
+                num_spec_decodes=0, num_decodes=2, non_spec_state_indices_tensor=torch.tensor([2, 5, 0, 0])
+            )
+
+    runtime.update(AscendGDNHostMetadataBuilder=BaseBuilder, mamba_get_block_table_tensor=lambda table, *args: table)
+    _definitions(
+        "vllm_ascend/ops/gdn_attn_builder.py",
+        {"AscendMegaKDAHostMetadataBuilder"},
+        runtime,
+        methods={"__init__", "_ensure_mega_tracker", "build"},
+        bases="AscendGDNHostMetadataBuilder",
+    )
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            static_forward_context={"target": SimpleNamespace(kv_cache=(torch.zeros(16, 3, 24), torch.zeros(16)))}
+        ),
+        cache_config=SimpleNamespace(mamba_cache_mode="none"),
+    )
+    builder = runtime["AscendMegaKDAHostMetadataBuilder"](None, ["target"], config, torch.device("cpu"))
+    common = SimpleNamespace(
+        num_reqs=2,
+        num_actual_tokens=2,
+        query_start_loc_cpu=torch.tensor([0, 1, 2]),
+        query_start_loc=torch.tensor([0, 1, 2]),
+        block_table_tensor=torch.tensor([[2], [5]]),
+        seq_lens=torch.tensor([11, 21]),
+        is_prefilling=torch.tensor([False, False]),
+    )
+    common.unpadded = lambda *args: common
+    common.compute_num_computed_tokens = lambda: common.seq_lens - 1
+    metadata = builder.build(0, common)
+    assert metadata.mega_first_verify.tolist() == [1, 1, 0, 0]
+    first_pointer = metadata.mega_first_verify.data_ptr()
+    common.seq_lens += 1
+    metadata = builder.build(0, common)
+    assert metadata.mega_first_verify.tolist() == [0, 0, 0, 0]
+    assert metadata.mega_first_verify.data_ptr() == first_pointer
 
 
 def test_pd_decode_worker_releases_nd_projections(runtime):

@@ -366,3 +366,23 @@ older diagnostic with the same meaning. Accept the exact installed shape
 message as well, retaining the synchronous workspace API gate,1024-element
 alignment checks and propagation of all other failures. Test both error
 formats at2048/4096 and reject an invalid1280-element requirement.
+
+### 2026-12-02: protect the first ordinary ReplaySSM decode
+
+The native K3.1 graph and eager runs complete all boundary,100k and concurrent
+requests with block768 and ReplaySSM enabled on both sides. Both full64-token
+target prefill references match. Reuse/reorder checks still differ at output14
+(newline/comma); retain these failures until the controls establish the cause.
+
+The K3 target-only PD control is initially slow because its one-token C8 prolog
+and DCP merge need first-use compilation. Worker stacks confirm compilation,
+and the request completes with a longer timeout. Its output then differs from
+the target prefill reference starting at token zero, so it is not a valid
+numeric control yet. Ordinary ReplaySSM decode commits one record before the
+first step even though prefill/PD load has not produced a pending record.
+The first-round skip previously applied only to speculative Verify.
+
+Track first-round history for pure decode, stage its graph padding flags, and
+apply the existing commit skip to that metadata too. Preserve the history
+contract for a no-draft step within an existing speculative model. Regression
+tests cover first/subsequent steps, reused request slots and null graph rows.

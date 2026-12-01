@@ -1109,6 +1109,8 @@ class AscendMegaKDAHostMetadataBuilder(AscendGDNHostMetadataBuilder):
                 self.vllm_config.cache_config.mamba_cache_mode,
             )
             spec_mask = spec_mask_cpu.to(device=m.query_start_loc.device, non_blocking=True)
+            if self.num_spec == 0:
+                spec_mask.fill_(True)
             first = self._mega_tracker.update(
                 block_table[:, 0],
                 m.compute_num_computed_tokens(),
@@ -1142,6 +1144,12 @@ class AscendMegaKDAHostMetadataBuilder(AscendGDNHostMetadataBuilder):
             accepted = metadata.num_accepted_tokens[:graph_batch].to(torch.int32)
             torch.where(first_buffer > 0, torch.ones_like(accepted), accepted, out=conv_accepted)
             metadata.mega_conv_accepted_tokens = conv_accepted
+        elif self.num_spec == 0 and metadata.num_decodes and not metadata.mega_has_folded_prefills:
+            graph_batch = metadata.non_spec_state_indices_tensor.shape[0]
+            first_buffer = self._mega_first_verify[:graph_batch]
+            first_buffer.zero_()
+            first_buffer[: metadata.num_decodes].copy_(first[: metadata.num_decodes])
+            metadata.mega_first_verify = first_buffer
         return metadata
 
 

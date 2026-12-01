@@ -132,7 +132,11 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         else:
             query_lens = torch.diff(input_batch.query_start_loc[: count + 1])
             if drafts is None:
-                spec_mask = torch.zeros(count, dtype=torch.bool, device=device)
+                # Pure decode also commits ReplaySSM records. Its first step
+                # after prefill/PD load has no pending record to commit.
+                spec_mask = torch.full(
+                    (count,), self.vllm_config.speculative_config is None, dtype=torch.bool, device=device
+                )
             else:
                 spec_mask_cpu = torch.empty(count, dtype=torch.bool, pin_memory=device.type == "npu")
                 torch.ge(drafts[:count], 0, out=spec_mask_cpu)
