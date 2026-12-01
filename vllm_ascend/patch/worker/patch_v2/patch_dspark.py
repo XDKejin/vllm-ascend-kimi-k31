@@ -39,6 +39,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import patch
 
+import torch
 import vllm.envs as vllm_envs
 import vllm.model_executor.models.utils as model_utils
 import vllm.v1.worker.gpu.spec_decode.dspark.speculator as speculator_module
@@ -56,6 +57,22 @@ from vllm_ascend.worker.v2.pp_transport import (
 _original_get_draft_quant_config = model_utils.get_draft_quant_config
 _original_load_dspark_model = dspark_utils.load_dspark_model
 _original_maybe_share_target_embed = eagle_utils.maybe_share_target_embed
+_original_should_share = eagle_utils._should_share
+
+
+def _npu_safe_should_share(draft_model, flag, draft, target):
+    """Keep exact equality checks off NPU when comparing owned vocab weights."""
+    if (
+        getattr(draft_model, flag, False)
+        and draft is not None
+        and target is not None
+        and draft.weight.device.type in ("npu", "privateuseone")
+    ):
+        # torch.equal can allocate a vocabulary-sized temporary on NPU. Draft
+        # loading runs once, so compare on CPU just as upstream does for CUDA
+        # under memory pressure, preserving both owned and shared weights.
+        return torch.equal(draft.weight.cpu(), target.weight.cpu())
+    return _original_should_share(draft_model, flag, draft, target)
 
 
 def _pp_safe_maybe_share_target_embed(draft_model, draft_inner, target_inner):
@@ -84,9 +101,10 @@ def _load_dspark_model_with_target_quant(target_model, vllm_config):
     # Legacy Spec+PP loader bypass, retained behind the release selector; the
     # supported release uses the native protocol so this is currently inactive.
     bypass_pp_guard = spec_pp_support is not None and use_legacy_spec_pp()
+    original_eagle_should_share = eagle_utils._should_share
+    eagle_utils._should_share = _npu_safe_should_share
     if bypass_pp_guard:
         # Release binds get_pp_group globally and imports _should_share locally.
-        original_eagle_should_share = eagle_utils._should_share
         original_get_pp_group = dspark_utils.get_pp_group
         single_rank_pp_group = SimpleNamespace(world_size=1)
         dspark_utils.get_pp_group = lambda: single_rank_pp_group
@@ -98,7 +116,7 @@ def _load_dspark_model_with_target_quant(target_model, vllm_config):
                 return False
             if target is not None and not hasattr(target, "weight"):
                 return False
-            return original_eagle_should_share(eagle, flag, draft, target)
+            return _npu_safe_should_share(eagle, flag, draft, target)
 
         eagle_utils._should_share = should_share
     if inherits_target_quant:
@@ -120,10 +138,10 @@ def _load_dspark_model_with_target_quant(target_model, vllm_config):
             return _original_load_dspark_model(target_model, draft_config)
     finally:
         eagle_utils.maybe_share_target_embed = _original_maybe_share_target_embed
+        eagle_utils._should_share = original_eagle_should_share
         if inherits_target_quant:
             model_utils.get_draft_quant_config = _original_get_draft_quant_config
         if bypass_pp_guard:
-            eagle_utils._should_share = original_eagle_should_share
             dspark_utils.get_pp_group = original_get_pp_group
 
 

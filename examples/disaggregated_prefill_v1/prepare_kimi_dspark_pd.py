@@ -41,6 +41,9 @@ def prepare(template, output, name, submit):
                 text = text.replace("--block-size 1664", "--block-size 768")
                 text = text.replace("--cp-kv-cache-interleave-size 1664", "--cp-kv-cache-interleave-size 768")
             if width == 7:
+                runner_env = "export VLLM_USE_V2_MODEL_RUNNER=1"
+                assert runner_env in text
+                text = text.replace(runner_env, runner_env + "\nexport VLLM_KV_CACHE_LAYOUT=HND")
                 text = text.replace('"cudagraph_capture_sizes": [4, 8, 16]', '"cudagraph_capture_sizes": [8, 16, 32]')
         elif script == "pd_smoke.sh":
             text = text.replace(
@@ -65,6 +68,8 @@ def prepare(template, output, name, submit):
         "prefill_token_budget": 4096,
         "decode_token_budget": 512,
     }
+    if width == 7:
+        config["kv_cache_layout"] = "HND"
     (folder / "case.json").write_text(json.dumps(config, indent=2) + "\n")
     for script in folder.glob("*.sh"):
         subprocess.run(["bash", "-n", str(script)], check=True)

@@ -186,3 +186,76 @@ gitleaks setup. Codespell, typos, clang-format, markdownlint and actionlint
 passed. Formatter changes affected twelve files outside this iteration's
 changed files and were not applied to the serving checkout. The full log is
 /home/q00948745/start/validation_20261201/format_ci_latest.log.
+
+### 2026-12-01: diagnose the text-only runs and prepare their next retry
+
+All three latest attempts failed before inference. Owner-matched leases ran
+past the guard checks; the earlier root-lease guard termination is a separate
+failure. Preserve these logs and do not report any HTTP validation as passed.
+
+| Case | Job | First relevant failure |
+| --- | --- | --- |
+| K3 C8 MLA | c9f8098bfb2a4b91 | D graph warmup cannot resolve aclnnQuantFlashMlaMetadataDcp or its workspace symbol |
+| K3 C8 SWA | 2212b622d1114bd1 | D NPU embedding equality check exhausts HBM; P rejects the draft cache layout |
+| K3.1 BF16 SWA | ddb4b935540c430f | P MegaMoE capacity is eight tokens per rank for a 1024-token input; D rejects the draft cache layout |
+
+Generate both SWA P/D scripts with the existing VLLM_KV_CACHE_LAYOUT=HND
+setting. Mooncake transfers contiguous per-head byte ranges and explicitly
+validates this layout. Keep the layout validation enabled.
+
+K3.1 resolves to KimiK31ForConditionalGeneration. Include that architecture
+in the existing Kimi MegaMoE geometry, quantization, capacity and phase gates.
+Previously the outer model failed the initial geometry gate and reserved a
+decode-sized buffer, while the inner KimiLinear model subsequently enabled
+MegaMoE. The shared gates must recognize both model wrappers before loading.
+Retain the existing supported-layout checks and conservative mixed-model
+fallbacks.
+
+For DSpark loading, compare owned NPU embedding/head weights on CPU. Upstream
+only applies its low-memory fallback to CUDA, so its NPU equality operation
+requested a 2.19 GiB temporary with less than 480 MiB free. Preserve exact
+equality and ownership decisions, and restore the upstream helper after both
+successful and failed loads. This is a loading check, outside inference.
+
+The observed cache layouts already use the requested max-group pool stride:
+K3 SWA P has page=3833856, slots=24, stride=92012544 and 67 common blocks;
+K3.1 SWA D has page=3244032, slots=24, stride=77856768 and 134 blocks. These
+TP4/spec7 figures do not establish runtime reclamation or output correctness.
+
+The C8 DCP metadata ABI still needs inspection inside the compute container.
+Do not disable DCP, graph checks or metadata validation to hide that failure.
+The host's su policy changed at 19:38 to require wheel membership. The current
+account is outside that group, sudo only permits the owner-checking a-docker
+wrapper, and that wrapper has no container sharing ACL. An administrator must
+restore an authorized container entry before the NPU retries can be submitted.
+
+### 2026-12-01: create an owned container and enable the native C8 package
+
+With user authorization, create kimi_c8_qsy owned by q00948745 using the
+setup_docker.sh snapshot a710f6c3aa93. Bind the complete /home tree so that
+the existing repository, launchers and all checkpoints retain their paths.
+The policy wrapper rejects the uburma/ummu directories as device arguments;
+they are already present in the privileged container. Leave the wrapper and
+guard unchanged. Future leases belong to the same account as this container.
+
+The C8 operator installer already exists at
+/home/p00979900/infer/pkg/cann-ops-transformer-kimi_c8_linux-aarch64.run.
+Its custom library exports both missing DCP metadata symbols. Install it in
+the new container at /opt/kimi-c8-validation and source its generated vendor
+environment after CANN/customize setup. The case runtime environment is
+/home/q00948745/start/validation_20261201/runtime_kimi_c8_qsy.env and also
+retains the existing DSL 0.8.0 override. Both symbols resolve successfully;
+actual NPU execution still requires the queued preflight and PD cases.
+
+The PyTorch +cpu suffix is normal when paired with torch_npu; it does not
+establish missing Ascend support. The snapshot's torch_npu 2.10.0.post7
+imports successfully with PyTorch 2.10.0. Record these versions when comparing
+new runs with the original container.
+
+Validation of this iteration: 30 V2 MegaMoE tests, 17 phase-policy tests,
+four weight-sharing tests, 12 shared-cache tests and three SWA PD tests pass.
+All generated launch scripts pass bash syntax checks, both SWA profiles
+select HND, and the K3.1 profile retains block/interleave 768. Changed Python
+files pass Ruff lint/format checks. Full format.sh ci is running in an isolated
+worktree; Node environment provisioning is waiting on its download. No full
+PD request or runtime cache-reclamation result has passed yet.

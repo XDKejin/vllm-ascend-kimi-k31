@@ -44,9 +44,9 @@ def test_dspark_draft_partition_isolation(monkeypatch, legacy, pp_size, fail):
         assert _should_share is patch_dspark.eagle_utils._should_share
         assert "_should_share" not in vars(patch_dspark.dspark_utils)
         if bypass_pp_guard:
-            assert _should_share is not should_share
+            assert _should_share is not patch_dspark._npu_safe_should_share
         else:
-            assert _should_share is should_share
+            assert _should_share is patch_dspark._npu_safe_should_share
         if fail:
             raise RuntimeError("draft load failed")
         return target
