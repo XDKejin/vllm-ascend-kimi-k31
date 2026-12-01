@@ -1839,10 +1839,12 @@ def _validate_kimi_k31_bf16_dcp(vllm_config: VllmConfig) -> bool:
         not vllm_config.use_v2_model_runner
         or parallel.prefill_context_parallel_size != 1
         or parallel.pipeline_parallel_size != 1
-        or parallel.tensor_parallel_size != 8
-        or parallel.decode_context_parallel_size != 8
+        or parallel.tensor_parallel_size not in (4, 8)
+        or parallel.decode_context_parallel_size != parallel.tensor_parallel_size
     ):
-        raise ValueError("Kimi K3.1 BF16 indexer with DCP requires RunnerV2, TP8, DCP8, PCP1 and PP1.")
+        raise ValueError(
+            "Kimi K3.1 BF16 indexer with DCP requires RunnerV2, matching TP4/DCP4 or TP8/DCP8, PCP1 and PP1."
+        )
     return True
 
 
@@ -1924,10 +1926,13 @@ def _validate_draft_decode_context_parallel_config(vllm_config: VllmConfig) -> N
         from vllm_ascend.core.kv_cache_interface import is_kimi_k31_model_config
 
         if is_kimi_k31_model_config(vllm_config.model_config):
-            if not _validate_kimi_k31_bf16_dcp(vllm_config) or draft_tensor_parallel_size != 8:
+            if (
+                not _validate_kimi_k31_bf16_dcp(vllm_config)
+                or draft_tensor_parallel_size != parallel_config.tensor_parallel_size
+            ):
                 raise ValueError(
-                    "Kimi K3.1 GQA DSpark with target DCP requires the RunnerV2 BF16 TP8/DCP8/PCP1/PP1 path "
-                    "and a TP8 draft."
+                    "Kimi K3.1 GQA DSpark with target DCP requires the RunnerV2 BF16 TP4/DCP4 or TP8/DCP8 path, "
+                    "PCP1/PP1 and matching target/draft TP."
                 )
         elif (
             parallel_config.prefill_context_parallel_size != 1

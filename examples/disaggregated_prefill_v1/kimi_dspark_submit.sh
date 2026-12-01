@@ -64,7 +64,7 @@ tag = ("QRUN_JOB_ID=" + sys.argv[1]).encode()
 
 def stop(sig):
     for path in Path("/proc").iterdir():
-        if not path.name.isdigit():
+        if not path.name.isdigit() or int(path.name) == os.getpid():
             continue
         try:
             fd = os.pidfd_open(int(path.name))

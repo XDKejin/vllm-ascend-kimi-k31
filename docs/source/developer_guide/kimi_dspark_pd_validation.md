@@ -123,3 +123,28 @@ uses runuser to submit through that account. The normal Docker policy
 wrapper verifies container ownership and the scheduler records the real
 submitting uid. This preserves normal queue ordering and lease validation.
 No scheduler state or guard policy is changed. Live confirmation is pending.
+
+### 2026-12-01: resolve runtime imports and the four-rank BF16 topology
+
+The owner-matched jobs passed guard enforcement and reached model startup.
+Both K3 cases then failed importing MegaKDA: the image's CANN DSL 0.8.4 lacks
+the reinterpret export required by its installed operator sources. The
+existing isolated DSL 0.8.0 at
+/home/p00979900/var/k3_panchao_validation/dsl080 passes both ReplaySSM
+operator import/signature checks when placed first on PYTHONPATH. Use a
+PD_ENV_FILE sourced after CANN setup for these validation cases; do not
+replace the global CANN installation. Import checks were run as a module
+to avoid tools/bisect shadowing Python's standard library.
+
+K3.1 rejected TP4/DCP4 before creating workers because its BF16 validator
+allowed only TP8/DCP8. Its sharded indexer, candidate exchange and SFA merge
+already use the actual DCP group size. Admit matching TP4/DCP4 in addition
+to TP8/DCP8; retain BF16, RunnerV2, PCP1/PP1 and matching draft TP checks.
+Add positive four/eight-rank and negative topology regressions. Native
+four-rank correctness remains subject to the queued request tests.
+
+The owner-aware Docker policy also propagates the job tag to cancellation
+helpers. Exclude the helper's own PID from tagged-process cleanup so it
+can finish the TERM/KILL sequence and let the next lease start cleanly.
+
+Validation: production BF16 topology validators passed CPU checks for TP4/DCP4 and TP8/DCP8, rejected mismatched and unsupported groups. A tagged CPU cleanup test terminated its worker while preserving the helper and unrelated process. Changed Python files passed Ruff; bash syntax and diff checks passed. Full pre-commit initialization failed fetching actionlint due to a GitHub connection reset.

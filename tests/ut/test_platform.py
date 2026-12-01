@@ -314,11 +314,24 @@ def _make_kimi_k31_bf16_dcp_config():
     )
 
 
-def test_kimi_k31_bf16_dcp_accepts_gqa_draft_with_tp_heads():
+@pytest.mark.parametrize("world", [4, 8])
+def test_kimi_k31_bf16_dcp_accepts_gqa_draft_with_tp_heads(world):
     config = _make_kimi_k31_bf16_dcp_config()
+    config.parallel_config.tensor_parallel_size = world
+    config.parallel_config.decode_context_parallel_size = world
+    config.speculative_config.draft_tensor_parallel_size = world
     assert _validate_kimi_k31_bf16_dcp(config)
     _validate_draft_decode_context_parallel_config(config)
-    assert config.parallel_config.decode_context_parallel_size == 8
+    assert config.parallel_config.decode_context_parallel_size == world
+
+
+@pytest.mark.parametrize("tp,dcp", [(4, 2), (8, 4), (4, 8), (16, 16)])
+def test_kimi_k31_bf16_dcp_rejects_unsupported_topology(tp, dcp):
+    config = _make_kimi_k31_bf16_dcp_config()
+    config.parallel_config.tensor_parallel_size = tp
+    config.parallel_config.decode_context_parallel_size = dcp
+    with pytest.raises(ValueError, match="matching TP4/DCP4 or TP8/DCP8"):
+        _validate_kimi_k31_bf16_dcp(config)
 
 
 @pytest.mark.parametrize("draft_eager", [None, False])
@@ -381,7 +394,7 @@ def test_kimi_k31_bf16_dcp_rejects_other_main_cache_formats(cache_dtype):
 def test_kimi_k31_dcp_keeps_tp_validation_for_other_drafts(field, value):
     config = _make_kimi_k31_bf16_dcp_config()
     setattr(config.speculative_config, field, value)
-    with pytest.raises(ValueError, match="draft model parallel config|a TP8 draft"):
+    with pytest.raises(ValueError, match="draft model parallel config|matching target/draft TP"):
         _validate_draft_decode_context_parallel_config(config)
 
 
