@@ -44,9 +44,9 @@ def test_dspark_draft_partition_isolation(monkeypatch, legacy, pp_size, fail):
         assert _should_share is patch_dspark.eagle_utils._should_share
         assert "_should_share" not in vars(patch_dspark.dspark_utils)
         if bypass_pp_guard:
-            assert _should_share is not should_share
+            assert _should_share is not patch_dspark._npu_safe_should_share
         else:
-            assert _should_share is should_share
+            assert _should_share is patch_dspark._npu_safe_should_share
         if fail:
             raise RuntimeError("draft load failed")
         return target
@@ -89,7 +89,7 @@ def test_kimi_k31_dcp8_loads_gqa_draft_with_its_own_parallel_config(monkeypatch)
         ),
     )
     monkeypatch.setattr(patch_qwen3_dflash, "get_dcp_group", lambda: SimpleNamespace(world_size=8))
-    monkeypatch.setattr(patch_qwen3_dflash, "_original_dflash_attention", lambda **kwargs: kwargs)
+    monkeypatch.setattr(patch_qwen3_dflash, "_original_dflash_attention", lambda **kwargs: SimpleNamespace(**kwargs))
 
     def load(target, draft_config):
         assert draft_config is not target_config
@@ -106,10 +106,13 @@ def test_kimi_k31_dcp8_loads_gqa_draft_with_its_own_parallel_config(monkeypatch)
 
     monkeypatch.setattr(patch_dspark, "_original_load_dspark_model", load)
     with set_current_vllm_config(target_config):
-        assert patch_qwen3_dflash.qwen3_dflash.Attention() == {}
-        assert patch_dspark._load_dspark_model_with_target_quant(object(), target_config) == {
-            "attn_backend": AscendKimiK31GQADraftAttentionBackend
-        }
+        target_attention = patch_qwen3_dflash.qwen3_dflash.Attention()
+        assert target_attention.is_kimi_gqa_draft
+        assert not target_attention.align_kv_cache_with_mamba
+        assert not hasattr(target_attention, "attn_backend")
+        draft_attention = patch_dspark._load_dspark_model_with_target_quant(object(), target_config)
+        assert draft_attention.attn_backend is AscendKimiK31GQADraftAttentionBackend
+        assert draft_attention.is_kimi_gqa_draft
         assert get_current_vllm_config() is target_config
         assert target_config.parallel_config.decode_context_parallel_size == 8
         assert target_config.parallel_config.cp_kv_cache_interleave_size == 1664
