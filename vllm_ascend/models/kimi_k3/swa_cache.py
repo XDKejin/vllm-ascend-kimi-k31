@@ -164,6 +164,17 @@ def kimi_swa_cache_config(config, groups, available_memory):
     if num_blocks is None:
         num_blocks = available_memory // pool_bytes if pool_bytes else 0
     size = pool_bytes * num_blocks
+    logger.info(
+        "Kimi SWA BlockPool: available_bytes=%d, page_bytes=%d, physical_layer_slots=%d, "
+        "bytes_per_block=%d, num_blocks=%d, allocated_bytes=%d, target_dcp=%d",
+        available_memory,
+        page,
+        slots,
+        pool_bytes,
+        num_blocks,
+        size,
+        config.parallel_config.decode_context_parallel_size,
+    )
     tensors = [
         KVCacheTensor(
             size=size,

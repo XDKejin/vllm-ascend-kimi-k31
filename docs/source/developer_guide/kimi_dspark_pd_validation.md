@@ -31,6 +31,8 @@ than the sum of target and draft group sizes. K3.1 includes its indexer in
 each complete MLA page before choosing the common page size. The TP8 report's
 958464-byte page is not an expected constant for these TP4 runs.
 
+K3.1 BF16 uses block/interleave=768; both C8 cases retain 1664.
+
 ## Iterations
 
 ### 2026-12-01: allow the four-rank C8 decode topology
@@ -56,3 +58,45 @@ reference passed CPU checks for DCP4 and DCP8. Ruff lint and formatting
 passed for the changed Python files. `bash format.sh ci` could not run its
 hooks because pre-commit is absent from the serving image. NPU and PD results
 will be recorded after the scheduler grants the lease.
+
+### 2026-12-01: make the lease visible to Docker and queue all cases
+
+The initial job exited with 137 at 17:24:45 Asia/Shanghai before cache
+initialization. The supplied qrun-guard broadcast identifies its exact
+container and timeout command. Docker events confirm the same exit time;
+container memory counters show no OOM kill. Do not classify this as an
+attention or cache failure.
+
+The launcher now assigns QRUN_JOB_ID, QRUN_ASSIGNED_CARDS and runtime device
+IDs through Docker exec environment flags. It also waits up to 120 seconds
+for assigned devices to have no running processes, because the scheduler
+reserves cards without inspecting physical occupancy. This check does not
+terminate other workloads. The container timeout subtracts that waiting
+time from its budget. Guard acceptance still needs a new live attempt.
+
+The versioned prepare_kimi_dspark_pd.py and validate_kimi_dspark_pd.py
+helpers create separate case directories from the site's launch templates.
+They retain manifests, complete request/response pairs and P/D metrics, test
+1664/2048 boundaries, 100000-token prompts, repeated prefixes, four concurrent
+requests and reversed request order. Each successful case releases its lease.
+K3.1 BF16 explicitly uses block/interleave=768 as requested. C8 uses 1664;
+SWA verification uses seven tokens in both models. All cases enable the
+existing MegaKDA ReplaySSM path and use a 4096-token prefill batch.
+
+The shared SWA planner now logs available bytes, padded page bytes, physical
+layer slots, allocator stride, block count, allocated bytes and target DCP.
+These are startup diagnostics; they do not change allocation behavior.
+The 28 standalone planner, view and PD regression tests passed. Changed
+Python files passed Ruff checks. Full pre-commit hooks remain unavailable
+in the serving image.
+
+Queued jobs:
+
+| Case | Job |
+| --- | --- |
+| K3 C8 MLA retry | 1b2a3c4a203f48ad |
+| K3 C8 SWA | da74e03b23fd44bb |
+| K3.1 BF16 SWA, block 768 | 584a4d6d79de4e89 |
+
+Logs are under /home/q00948745/start/validation_20261201, separated by case
+and run directory. Results are pending until these jobs execute.
