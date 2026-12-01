@@ -259,3 +259,34 @@ select HND, and the K3.1 profile retains block/interleave 768. Changed Python
 files pass Ruff lint/format checks. Full format.sh ci is running in an isolated
 worktree; Node environment provisioning is waiting on its download. No full
 PD request or runtime cache-reclamation result has passed yet.
+
+### 2026-12-01: preserve SWA token blocks with ReplaySSM enabled
+
+All six prepared model launchers explicitly enable
+additional_config.enable_mega_kda_replayssm on both P and D, matching the
+local dp_start_swa scripts. Parsed launch-config assertions passed and are
+saved in prepared_20261201_2125/replayssm_script_audit.json. Older P/D logs
+also record this option as true.
+
+Those older logs expose a separate late-alignment bug: generic platform
+alignment grows K3 blocks from 1664 to 3328 and K3.1 blocks from 768 to 2304
+so that attention payloads cover a recurrent state. The SWA planner already
+aligns physical byte pages to max(complete MLA+indexer, KDA, SWA), making that
+token-block growth redundant. Skip only that generic alignment for V2 Kimi
+sliding-window GQA drafts. Retain the requested attention block and align-mode
+Mamba checkpoint block; let the shared planner pad physical pages. Other
+drafts, models and V1 retain their existing alignment.
+
+Standalone regressions cover K3 block1664, K3.1 block768/896, P/D DCP1/4/8,
+repeated initialization, align/none checkpoint modes and the excluded paths.
+Actual model startup must still confirm the effective block sizes.
+
+The new container's native C8 DCP metadata preflight passed on NPU in
+job aaaf68a3b102450a, returning a [2,4096] metadata tensor. The test uses
+mask_mode0, matching the existing production DCP contract. Its prior mask3
+failure was a test-input error.
+
+The new 4P4D jobs are848558eba39d410b (K3 MLA),8f0db5bdac8a4b35 (K3 SWA)
+and b44bd9cfb1504226 (K3.1 SWA), using kimi_c8_qsy. They remain queued
+behind another account's blocked lease; no PD request has passed. The full
+isolated format check failed provisioning Node with an SSL unexpected EOF.
