@@ -24,7 +24,7 @@ def _create_dflash_attention(*args, **kwargs):
         if config.parallel_config.decode_context_parallel_size == 1 and get_dcp_group().world_size > 1:
             kwargs["attn_backend"] = AscendKimiK31GQADraftAttentionBackend
     layer = _original_dflash_attention(*args, **kwargs)
-    if config is not None and uses_kimi_gqa_draft(config):
+    if config is not None and getattr(config, "use_v2_model_runner", False) and uses_kimi_gqa_draft(config):
         layer.is_kimi_gqa_draft = True
         layer.align_kv_cache_with_mamba = False
     return layer
