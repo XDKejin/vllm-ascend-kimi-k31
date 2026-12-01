@@ -31,7 +31,7 @@ def prepare(template, output, name, submit):
             text = text.replace('"num_speculative_tokens":3', f'"num_speculative_tokens":{width}')
             text = text.replace('"mla_cache_mode":"C8"', f'"mla_cache_mode":"{mode}"')
             text = text.replace('"mla_cache_mode":', '"enable_mega_kda_replayssm":true,"mla_cache_mode":')
-            text = text.replace("--max-model-len 8192", "--max-model-len 132096")
+            text = text.replace("--max-model-len 8192", "--max-model-len 102400")
             # Long prompts are processed by P. Keep D's existing budget so
             # profiling fits before its temporary ND projections are released.
             if script == "prefill_container.sh":
@@ -64,6 +64,8 @@ def prepare(template, output, name, submit):
         "mla_cache_mode": mode,
         "verify_tokens": width,
         "block_size": 768 if mode == "C16" else 1664,
+        "max_model_len": 102400,
+        "enable_mega_kda_replayssm": True,
         "language_model_only": True,
         "prefill_token_budget": 4096,
         "decode_token_budget": 512,

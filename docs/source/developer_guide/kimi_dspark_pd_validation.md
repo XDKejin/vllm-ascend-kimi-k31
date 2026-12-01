@@ -290,3 +290,20 @@ The new 4P4D jobs are848558eba39d410b (K3 MLA),8f0db5bdac8a4b35 (K3 SWA)
 and b44bd9cfb1504226 (K3.1 SWA), using kimi_c8_qsy. They remain queued
 behind another account's blocked lease; no PD request has passed. The full
 isolated format check failed provisioning Node with an SSL unexpected EOF.
+
+### 2026-12-01: correct the reference workload and fit the 100k admission test
+
+Job848558eba39d410b starts both services, captures D graphs and completes
+all serial boundary tests, including a100000-token prompt with64 generated
+tokens. Its first16 tokens match fresh target prefill requests. The later
+reference check is invalid: the P producer skips decode-only weight/state
+reservations, so asking P to speculatively decode64 tokens produces zeros
+after its first token. Construct the full64-token target reference through
+successive one-token P prefill requests for both32- and2049-token prompts.
+Keep exact token equality; test that a mismatch at the final token fails.
+
+Job8f0db5bdac8a4b35 fails P admission before serving: max length132096 needs
+6.04GiB cache versus5.68GiB available (estimated limit123136). Set the test
+maximum to102400, which still covers100000+64 tokens. Preserve block1664
+for K3 and768 for K3.1, ReplaySSM on both P/D, and the common-page planner.
+Archive the failed attempts and rerun with the corrected validation workload.

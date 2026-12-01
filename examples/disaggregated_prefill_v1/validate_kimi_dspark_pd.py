@@ -108,18 +108,17 @@ def main():
     expected = {}
     for length in lengths:
         expected[length] = complete(args.url, prompts[length], f"serial_{length}", output)
-    # A fresh one-token request samples the target's prefill result before
-    # any draft verification step. Repeatedly extend it as a short reference.
-    reference_prompt = prompts[32].copy()
-    reference = []
-    for index in range(16):
-        token = complete(args.prefill, reference_prompt, f"target_only_{index:02d}", output, max_tokens=1)
-        reference.extend(token)
-        reference_prompt.extend(token)
-    assert reference == expected[32][: len(reference)], "DSpark output differs from target prefill reference"
+    # The PD producer reserves only prefill weights/state. Build the entire
+    # target reference through one-token prefill requests, without invoking
+    # the producer's unsupported speculative decode path.
     for length in (32, 2049):
-        eager = complete(args.prefill, prompts[length], f"prefill_eager_{length}", output)
-        assert eager == expected[length], f"Eager DCP1 differs from PD graph DCP4: {length}"
+        reference_prompt = prompts[length].copy()
+        reference = []
+        for index in range(len(expected[length])):
+            token = complete(args.prefill, reference_prompt, f"target_only_{length}_{index:02d}", output, max_tokens=1)
+            reference.extend(token)
+            reference_prompt.extend(token)
+        assert reference == expected[length], f"PD output differs from target prefill reference: {length}"
     # Reuse a long prefix after other requests have returned their pool IDs.
     for length in (2049, 1665, 32, 100000):
         actual = complete(args.url, prompts[length], f"repeat_{length}", output)
@@ -146,7 +145,7 @@ def main():
             "PD completion",
             "block/window crossings",
             "target prefill reference",
-            "P eager vs D graph",
+            "P eager prefill reference vs D graph",
             "prefix repeat",
             "KV reuse",
             "reordered concurrency",
