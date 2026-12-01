@@ -307,3 +307,17 @@ Job8f0db5bdac8a4b35 fails P admission before serving: max length132096 needs
 maximum to102400, which still covers100000+64 tokens. Preserve block1664
 for K3 and768 for K3.1, ReplaySSM on both P/D, and the common-page planner.
 Archive the failed attempts and rerun with the corrected validation workload.
+
+### 2026-12-01: retain exact mismatch evidence through the remaining checks
+
+K3.1 jobb44bd9cfb1504226 serves100000+64 tokens with block768, P156/D218
+blocks and a2002944-byte common page. The32-token prompt matches all64
+target prefill reference tokens. For2049 tokens, the first difference is
+output index14: PD continues the comma-separated list, while P starts a new
+line. Its cause is not established. Do not classify this as a passing result.
+
+Record top-five log probabilities in subsequent responses. Keep running
+reuse/concurrency checks after token differences, save the complete failure
+list in validation.json, then fail the job. An optional reference-cache reset
+allows checking fresh P prefill against prefix-cache reuse. Continue graph
+and eager controls with ReplaySSM enabled and K3.1 block768.

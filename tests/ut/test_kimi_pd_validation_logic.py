@@ -11,14 +11,16 @@ from unittest.mock import patch
 
 
 class TestKimiPDValidation(unittest.TestCase):
-    def run_validation(self, corrupt_reference=False):
+    def run_validation(self, corrupt_reference=False, reset_reference=False):
         source = Path(__file__).resolve().parents[2] / "examples/disaggregated_prefill_v1/validate_kimi_dspark_pd.py"
         spec = importlib.util.spec_from_file_location("pd_validation", source)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         reference_calls = []
+        executed = []
 
         def complete(base, prompt, name, output, max_tokens=64):
+            executed.append(name)
             if base == "prefill":
                 self.assertEqual(max_tokens, 1, "producer must only execute prefill")
                 reference_calls.append((len(prompt), name))
@@ -33,13 +35,26 @@ class TestKimiPDValidation(unittest.TestCase):
             module.__file__ = str(root / "validate_requests.py")
             opener = unittest.mock.Mock()
             opener.open.side_effect = lambda *args, **kwargs: io.BytesIO(b"metrics")
+            argv = ["validate", "--url", "pd", "--prefill", "prefill", "--output", folder]
+            if reset_reference:
+                argv.append("--reset-reference-cache")
             with (
-                patch("sys.argv", ["validate", "--url", "pd", "--prefill", "prefill", "--output", folder]),
-                patch.object(module, "post", return_value={"tokens": [1]}),
+                patch("sys.argv", argv),
+                patch.object(module, "post", return_value={"tokens": [1]}) as post,
                 patch.object(module, "complete", side_effect=complete),
                 patch.object(module.urllib.request, "build_opener", return_value=opener),
             ):
-                module.main()
+                try:
+                    module.main()
+                finally:
+                    if corrupt_reference:
+                        summary = json.loads((root / "validation.json").read_text())
+                        self.assertEqual(summary["status"], "failed")
+                        self.assertIn("first token index=63", summary["failures"][0])
+                        self.assertIn("repeat_100000", executed)
+                        self.assertIn("reordered_4097", executed)
+                if reset_reference:
+                    self.assertEqual(sum(c.args[0] == "prefill/reset_prefix_cache" for c in post.call_args_list), 128)
             summary = json.loads((root / "validation.json").read_text())
             self.assertEqual(summary["status"], "passed")
         return reference_calls
@@ -51,6 +66,9 @@ class TestKimiPDValidation(unittest.TestCase):
     def test_last_reference_token_is_checked(self):
         with self.assertRaisesRegex(AssertionError, "PD output differs.*2049"):
             self.run_validation(corrupt_reference=True)
+
+    def test_fresh_prefill_reference_clears_prefix_cache(self):
+        self.run_validation(reset_reference=True)
 
 
 if __name__ == "__main__":

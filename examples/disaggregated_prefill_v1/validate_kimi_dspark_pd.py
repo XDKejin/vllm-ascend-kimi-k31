@@ -29,6 +29,7 @@ def complete(base, prompt, name, output, max_tokens=64):
         "seed": 1024,
         "ignore_eos": True,
         "return_token_ids": True,
+        "logprobs": 5,
     }
     started = time.monotonic()
     result = post(base + "/v1/completions", body)
@@ -69,6 +70,7 @@ def main():
     parser.add_argument("--prefill", default="http://127.0.0.1:7100")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--snapshot-only", action="store_true")
+    parser.add_argument("--reset-reference-cache", action="store_true")
     args = parser.parse_args()
     if args.snapshot_only:
         save_snapshot(args.output)
@@ -106,6 +108,7 @@ def main():
     )
     prompts = {length: [seed[-1]] * (length - len(suffix)) + suffix for length in lengths}
     expected = {}
+    failures = []
     for length in lengths:
         expected[length] = complete(args.url, prompts[length], f"serial_{length}", output)
     # The PD producer reserves only prefill weights/state. Build the entire
@@ -115,14 +118,19 @@ def main():
         reference_prompt = prompts[length].copy()
         reference = []
         for index in range(len(expected[length])):
+            if args.reset_reference_cache:
+                post(args.prefill + "/reset_prefix_cache", {})
             token = complete(args.prefill, reference_prompt, f"target_only_{length}_{index:02d}", output, max_tokens=1)
             reference.extend(token)
             reference_prompt.extend(token)
-        assert reference == expected[length], f"PD output differs from target prefill reference: {length}"
+        if reference != expected[length]:
+            first = next(i for i, (a, b) in enumerate(zip(reference, expected[length])) if a != b)
+            failures.append(f"PD output differs from target prefill reference: {length}, first token index={first}")
     # Reuse a long prefix after other requests have returned their pool IDs.
     for length in (2049, 1665, 32, 100000):
         actual = complete(args.url, prompts[length], f"repeat_{length}", output)
-        assert actual == expected[length], f"Greedy output changed after cache reuse: {length}"
+        if actual != expected[length]:
+            failures.append(f"Greedy output changed after cache reuse: {length}")
     concurrent_lengths = (32, 1665, 2049, 4097)
     for phase, order in (("concurrent", concurrent_lengths), ("reordered", concurrent_lengths[::-1])):
         with ThreadPoolExecutor(max_workers=4) as executor:
@@ -131,13 +139,16 @@ def main():
                 for length in order
             }
             for length, future in futures.items():
-                assert future.result() == expected[length], f"Greedy output changed under {phase}: {length}"
+                if future.result() != expected[length]:
+                    failures.append(f"Greedy output changed under {phase}: {length}")
     for role, url in (("prefill", args.prefill), ("decode", "http://127.0.0.1:7101")):
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(url + "/metrics", timeout=10) as response:
             (args.output / (role + "_metrics.prom")).write_bytes(response.read())
     summary = {
-        "status": "passed",
+        "status": "failed" if failures else "passed",
+        "failures": failures,
+        "reset_reference_cache": args.reset_reference_cache,
         "serial_lengths": lengths,
         "concurrent_requests": 4,
         "block_size": block,
@@ -152,6 +163,7 @@ def main():
         ],
     }
     (args.output / "validation.json").write_text(json.dumps(summary, indent=2) + "\n")
+    assert not failures, "; ".join(failures)
     print("PD VALIDATION PASSED", flush=True)
 
 
