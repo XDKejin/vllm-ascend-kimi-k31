@@ -348,3 +348,11 @@ group then agrees on the local boundary and Mooncake receives the correct
 positive external token count. Retain the upstream lookup for other requests.
 Standalone regressions replay K3/K3.1 blocks1664/768/896 and DCP4/8, plus
 producer/local/non-shared exclusions. Rerun the full real cache-reuse suite.
+
+The initial graph/eager controls started before that fix and extension
+installation (their manifests identify487a6e867). Both complete the serial
+tests but the optional reset endpoint returns404: this server does not expose
+development cache routes. Replace global reset with a unique cache_salt for
+each fresh reference request, using the supported completion protocol.
+Do not treat either interrupted control as an accuracy pass. Archive scripts
+and extension hashes at the start of each subsequent attempt.

@@ -2,8 +2,10 @@
 """Exercise PD window boundaries, concurrent requests and recycled KV pages."""
 
 import argparse
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import time
 import urllib.request
@@ -20,7 +22,7 @@ def post(url, body):
         return json.load(response)
 
 
-def complete(base, prompt, name, output, max_tokens=64):
+def complete(base, prompt, name, output, max_tokens=64, cache_salt=None):
     body = {
         "model": "kimi-k3",
         "prompt": prompt,
@@ -31,6 +33,8 @@ def complete(base, prompt, name, output, max_tokens=64):
         "return_token_ids": True,
         "logprobs": 5,
     }
+    if cache_salt is not None:
+        body["cache_salt"] = cache_salt
     started = time.monotonic()
     result = post(base + "/v1/completions", body)
     (output / (name + ".json")).write_text(json.dumps({"request": body, "response": result}, ensure_ascii=False))
@@ -57,7 +61,22 @@ def save_snapshot(output):
         "commit": commit,
         "job": os.environ["QRUN_JOB_ID"],
         "devices": os.environ["ASCEND_RT_VISIBLE_DEVICES"],
+        "extensions": {
+            str(path): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in Path(repo, "vllm_ascend").glob("vllm_ascend_C*.so")
+        },
     }
+    scripts = output / "launch_snapshot"
+    scripts.mkdir(exist_ok=True)
+    for name in (
+        "case.json",
+        "submit_pd.sh",
+        "pd_smoke.sh",
+        "prefill_container.sh",
+        "decode_container.sh",
+        "validate_requests.py",
+    ):
+        shutil.copyfile(Path(__file__).with_name(name), scripts / name)
     for role, variable in (("target", "MODEL_PATH"), ("draft", "DRAFT_MODEL_PATH")):
         path = Path(os.environ[variable])
         snapshot[role] = {"path": str(path), "config": json.loads((path / "config.json").read_text())}
@@ -70,7 +89,7 @@ def main():
     parser.add_argument("--prefill", default="http://127.0.0.1:7100")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--snapshot-only", action="store_true")
-    parser.add_argument("--reset-reference-cache", action="store_true")
+    parser.add_argument("--fresh-reference", "--reset-reference-cache", action="store_true")
     args = parser.parse_args()
     if args.snapshot_only:
         save_snapshot(args.output)
@@ -118,10 +137,9 @@ def main():
         reference_prompt = prompts[length].copy()
         reference = []
         for index in range(len(expected[length])):
-            if args.reset_reference_cache:
-                reset = post(args.prefill + "/reset_prefix_cache", {})
-                assert reset.get("success"), f"P prefix cache reset failed: {reset}"
-            token = complete(args.prefill, reference_prompt, f"target_only_{length}_{index:02d}", output, max_tokens=1)
+            name = f"target_only_{length}_{index:02d}"
+            salt = f"{name}-{time.monotonic_ns()}" if args.fresh_reference else None
+            token = complete(args.prefill, reference_prompt, name, output, max_tokens=1, cache_salt=salt)
             reference.extend(token)
             reference_prompt.extend(token)
         if reference != expected[length]:
@@ -149,7 +167,7 @@ def main():
     summary = {
         "status": "failed" if failures else "passed",
         "failures": failures,
-        "reset_reference_cache": args.reset_reference_cache,
+        "fresh_reference": args.fresh_reference,
         "serial_lengths": lengths,
         "concurrent_requests": 4,
         "block_size": block,
