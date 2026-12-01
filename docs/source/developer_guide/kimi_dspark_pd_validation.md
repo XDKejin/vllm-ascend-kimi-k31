@@ -148,3 +148,19 @@ helpers. Exclude the helper's own PID from tagged-process cleanup so it
 can finish the TERM/KILL sequence and let the next lease start cleanly.
 
 Validation: production BF16 topology validators passed CPU checks for TP4/DCP4 and TP8/DCP8, rejected mismatched and unsupported groups. A tagged CPU cleanup test terminated its worker while preserving the helper and unrelated process. Changed Python files passed Ruff; bash syntax and diff checks passed. Full pre-commit initialization failed fetching actionlint due to a GitHub connection reset.
+
+### 2026-12-01: skip vision profiling for the text validation matrix
+
+With DSL 0.8.0 selected, K3 MLA prefill started and registered 97 pool blocks
+(5020434432 bytes per rank). Its groups were 24 target plus 3 causal draft
+layers, followed by three groups of 23 KDA layers. Decode instead exhausted
+HBM during the vision encoder's profiling all-gather (526 MiB allocation,
+262 MiB free). At that stage its 87.71 GiB load footprint still includes
+both ND and NZ KDA projections. The existing post-profile ND release had
+not yet run. This is a profiling failure before PD requests.
+
+These tests exercise text prompts only. Prepare them with the existing
+language-model-only option, which skips vision tower weights and encoder
+profiling. Keep ReplaySSM and its existing post-profile weight release.
+No cache planner or weight-lifetime code changes are needed for this retry.
+This matrix does not validate multimodal inputs.

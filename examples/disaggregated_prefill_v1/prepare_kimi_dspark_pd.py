@@ -33,6 +33,7 @@ def prepare(template, output, name, submit):
             text = text.replace('"mla_cache_mode":', '"enable_mega_kda_replayssm":true,"mla_cache_mode":')
             text = text.replace("--max-model-len 8192", "--max-model-len 132096")
             text = text.replace("--max-num-batched-tokens 512", "--max-num-batched-tokens 4096")
+            text = text.replace("--limit-mm-per-prompt '{\"vision_chunk\": 2}'", "--language-model-only")
             if mode == "C16":
                 text = text.replace("--block-size 1664", "--block-size 768")
                 text = text.replace("--cp-kv-cache-interleave-size 1664", "--cp-kv-cache-interleave-size 768")
@@ -57,6 +58,7 @@ def prepare(template, output, name, submit):
         "mla_cache_mode": mode,
         "verify_tokens": width,
         "block_size": 768 if mode == "C16" else 1664,
+        "language_model_only": True,
     }
     (folder / "case.json").write_text(json.dumps(config, indent=2) + "\n")
     for script in folder.glob("*.sh"):
