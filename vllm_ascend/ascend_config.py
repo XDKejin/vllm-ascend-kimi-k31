@@ -583,8 +583,9 @@ class AscendConfig:
     # FULL graphs wait on descriptor-specific external events at consumers.
     # Default to overlap on A5 only; explicit settings override this policy.
     multistream_engram_overlap: bool = dataclasses.field(
-        default_factory=lambda: get_current_hardware_profile().device_adaptor_family
-        == DeviceAdaptorFamily.FP8_OPTIMIZED
+        default_factory=lambda: (
+            get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
+        )
     )
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
@@ -699,18 +700,18 @@ class AscendConfig:
         if getattr(parallel, "prefill_context_parallel_size", 1) != 1:
             raise ValueError("mla_cache_mode=C8 currently requires prefill_context_parallel_size=1")
         dcp = getattr(parallel, "decode_context_parallel_size", 1)
-        if dcp not in (1, 8):
-            raise ValueError("mla_cache_mode=C8 currently supports decode_context_parallel_size=1 or 8")
-        if dcp == 8 and getattr(parallel, "cp_kv_cache_interleave_size", None) != 1664:
-            raise ValueError("mla_cache_mode=C8 with DCP8 requires cp_kv_cache_interleave_size=1664")
+        if dcp not in (1, 4, 8):
+            raise ValueError("mla_cache_mode=C8 currently supports decode_context_parallel_size=1, 4 or 8")
+        if dcp > 1 and getattr(parallel, "cp_kv_cache_interleave_size", None) != 1664:
+            raise ValueError("mla_cache_mode=C8 with DCP requires cp_kv_cache_interleave_size=1664")
         kv_transfer = getattr(vllm_config, "kv_transfer_config", None)
         if kv_transfer is not None:
             if getattr(kv_transfer, "is_kv_producer", False) and dcp != 1:
                 raise ValueError("mla_cache_mode=C8 KV producer requires decode_context_parallel_size=1")
             if kv_transfer.kv_connector not in ("MooncakeConnectorV2", "MooncakePullConnector"):
                 raise ValueError("mla_cache_mode=C8 P/D requires MooncakeConnectorV2 or MooncakePullConnector")
-            if dcp == 8 and getattr(vllm_config.cache_config, "block_size", None) != 1664:
-                raise ValueError("mla_cache_mode=C8 P/D with DCP8 requires block_size=1664")
+            if dcp > 1 and getattr(vllm_config.cache_config, "block_size", None) != 1664:
+                raise ValueError("mla_cache_mode=C8 P/D with DCP requires block_size=1664")
 
     @model_validator(mode="after")
     def _validate_user_input_ranges(self):
