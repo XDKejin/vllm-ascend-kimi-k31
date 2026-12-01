@@ -50,7 +50,14 @@ def prepare(template, output, name, submit):
         (folder / script).write_bytes(text.replace("\r\n", "\n").encode())
         (folder / script).chmod(0o755)
     shutil.copyfile(Path(__file__).with_name("validate_kimi_dspark_pd.py"), folder / "validate_requests.py")
-    config = {"case": name, "target": model, "draft": draft, "mla_cache_mode": mode, "verify_tokens": width}
+    config = {
+        "case": name,
+        "target": model,
+        "draft": draft,
+        "mla_cache_mode": mode,
+        "verify_tokens": width,
+        "block_size": 768 if mode == "C16" else 1664,
+    }
     (folder / "case.json").write_text(json.dumps(config, indent=2) + "\n")
     for script in folder.glob("*.sh"):
         subprocess.run(["bash", "-n", str(script)], check=True)

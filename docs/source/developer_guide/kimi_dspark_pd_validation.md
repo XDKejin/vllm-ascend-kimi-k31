@@ -100,3 +100,12 @@ Queued jobs:
 
 Logs are under /home/q00948745/start/validation_20261201, separated by case
 and run directory. Results are pending until these jobs execute.
+
+### 2026-12-01: strengthen reference and BF16 boundary checks
+
+The HTTP client now uses each case block size when choosing boundary inputs,
+including 768-token boundaries for K3.1. It compares a short DSpark sequence
+with sixteen fresh one-token target prefill decisions, and compares direct
+P-side eager generation with D-side graph generation at short and window
+crossing lengths. These are explicit checks in addition to repeated and
+concurrent outputs; all actual NPU results are still pending.

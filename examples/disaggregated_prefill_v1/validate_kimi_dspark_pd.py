@@ -47,6 +47,22 @@ def complete(base, prompt, name, output, max_tokens=64):
     return tokens
 
 
+def save_snapshot(output):
+    repo = "/home/vllm-workspace/vllm-ascend"
+    commit = subprocess.check_output(
+        ["git", "-c", f"safe.directory={repo}", "-C", repo, "rev-parse", "HEAD"], text=True
+    ).strip()
+    snapshot = {
+        "commit": commit,
+        "job": os.environ["QRUN_JOB_ID"],
+        "devices": os.environ["ASCEND_RT_VISIBLE_DEVICES"],
+    }
+    for role, variable in (("target", "MODEL_PATH"), ("draft", "DRAFT_MODEL_PATH")):
+        path = Path(os.environ[variable])
+        snapshot[role] = {"path": str(path), "config": json.loads((path / "config.json").read_text())}
+    (output / "manifest.json").write_text(json.dumps(snapshot, indent=2))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:7180")
@@ -55,19 +71,7 @@ def main():
     parser.add_argument("--snapshot-only", action="store_true")
     args = parser.parse_args()
     if args.snapshot_only:
-        repo = "/home/vllm-workspace/vllm-ascend"
-        commit = subprocess.check_output(
-            ["git", "-c", f"safe.directory={repo}", "-C", repo, "rev-parse", "HEAD"], text=True
-        ).strip()
-        snapshot = {
-            "commit": commit,
-            "job": os.environ["QRUN_JOB_ID"],
-            "devices": os.environ["ASCEND_RT_VISIBLE_DEVICES"],
-        }
-        for role, variable in (("target", "MODEL_PATH"), ("draft", "DRAFT_MODEL_PATH")):
-            path = Path(os.environ[variable])
-            snapshot[role] = {"path": str(path), "config": json.loads((path / "config.json").read_text())}
-        (args.output / "manifest.json").write_text(json.dumps(snapshot, indent=2))
+        save_snapshot(args.output)
         return
     output = args.output / "requests"
     output.mkdir(exist_ok=True, parents=True)
@@ -78,11 +82,44 @@ def main():
         args.prefill + "/tokenize",
         {"model": "kimi-k3", "prompt": "\nCount from one to five:", "add_special_tokens": False},
     )["tokens"]
-    lengths = (32, 1648, 1663, 1664, 1665, 2040, 2047, 2048, 2049, 3327, 3328, 4097, 6145, 100000)
+    profile = json.loads(Path(__file__).with_name("case.json").read_text())
+    block = profile.get("block_size", 768 if profile["mla_cache_mode"] == "C16" else 1664)
+    lengths = sorted(
+        {
+            32,
+            block - 16,
+            block - 1,
+            block,
+            block + 1,
+            2 * block - 1,
+            2 * block,
+            2 * block + 1,
+            1665,
+            2040,
+            2047,
+            2048,
+            2049,
+            4097,
+            6145,
+            100000,
+        }
+    )
     prompts = {length: [seed[-1]] * (length - len(suffix)) + suffix for length in lengths}
     expected = {}
     for length in lengths:
         expected[length] = complete(args.url, prompts[length], f"serial_{length}", output)
+    # A fresh one-token request samples the target's prefill result before
+    # any draft verification step. Repeatedly extend it as a short reference.
+    reference_prompt = prompts[32].copy()
+    reference = []
+    for index in range(16):
+        token = complete(args.prefill, reference_prompt, f"target_only_{index:02d}", output, max_tokens=1)
+        reference.extend(token)
+        reference_prompt.extend(token)
+    assert reference == expected[32][: len(reference)], "DSpark output differs from target prefill reference"
+    for length in (32, 2049):
+        eager = complete(args.prefill, prompts[length], f"prefill_eager_{length}", output)
+        assert eager == expected[length], f"Eager DCP1 differs from PD graph DCP4: {length}"
     # Reuse a long prefix after other requests have returned their pool IDs.
     for length in (2049, 1665, 32, 100000):
         actual = complete(args.url, prompts[length], f"repeat_{length}", output)
@@ -104,7 +141,16 @@ def main():
         "status": "passed",
         "serial_lengths": lengths,
         "concurrent_requests": 4,
-        "checks": ["PD completion", "block/window crossings", "prefix repeat", "KV reuse", "reordered concurrency"],
+        "block_size": block,
+        "checks": [
+            "PD completion",
+            "block/window crossings",
+            "target prefill reference",
+            "P eager vs D graph",
+            "prefix repeat",
+            "KV reuse",
+            "reordered concurrency",
+        ],
     }
     (args.output / "validation.json").write_text(json.dumps(summary, indent=2) + "\n")
     print("PD VALIDATION PASSED", flush=True)
