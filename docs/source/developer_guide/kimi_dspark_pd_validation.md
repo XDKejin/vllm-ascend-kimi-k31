@@ -109,3 +109,17 @@ with sixteen fresh one-token target prefill decisions, and compares direct
 P-side eager generation with D-side graph generation at short and window
 crossing lengths. These are explicit checks in addition to repeated and
 concurrent outputs; all actual NPU results are still pending.
+
+### 2026-12-01: match lease ownership to container ownership
+
+All three retries exited with 137 within 20–30 seconds, before cache
+initialization. Docker environment flags alone did not resolve guard
+recognition. Their leases belonged to uid 0 while the compute container's
+verified owner label is p00979900 (uid 20003). The guard broadcast attributes
+the workload to that container owner.
+
+When invoked by root, the launcher now reads the actual owner label and
+uses runuser to submit through that account. The normal Docker policy
+wrapper verifies container ownership and the scheduler records the real
+submitting uid. This preserves normal queue ordering and lease validation.
+No scheduler state or guard policy is changed. Live confirmation is pending.

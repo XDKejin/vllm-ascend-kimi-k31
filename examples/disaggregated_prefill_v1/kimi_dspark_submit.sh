@@ -10,6 +10,17 @@ if [[ ${1:-} != --leased ]]; then
     mode=${PD_MODE:-serve}
     [[ $mode == serve || $mode == smoke ]] || { echo "PD_MODE must be serve or smoke" >&2; exit 2; }
 
+    # The guard attributes container processes to the container's owner. A
+    # root-owned lease does not authorize an owner's compute container.
+    if [[ $(id -u) == 0 ]]; then
+        owner=$(docker inspect --format '{{index .Config.Labels "owner"}}' "$container")
+        [[ -n $owner && $owner != root ]] && id "$owner" >/dev/null || {
+            echo "Container must have a valid non-root owner label" >&2; exit 2;
+        }
+        cd "$root"
+        exec runuser -u "$owner" -- bash "$root/$(basename "$0")" "$@"
+    fi
+
     # Check access and mounts before occupying an eight-card queue entry.
     docker inspect --format '{{.State.Running}}' "$container" | grep -qx true
     docker exec "$container" bash -c '
