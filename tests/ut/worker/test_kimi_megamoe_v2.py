@@ -704,13 +704,20 @@ class TestKimiMegaMoEV2(unittest.TestCase):
         select = Mock(wraps=self.ns["select_moe_comm_method"])
         self.ns["select_moe_comm_method"] = select
         release_weights = Mock(return_value=1024)
-        with patch.dict(sys.modules, {"vllm_ascend.ops.kimi_kda": NS(release_mega_kda_nd_weights=release_weights)}):
+        release_prolog_weights = Mock(return_value=512)
+        kda = NS(
+            release_mega_kda_nd_weights=release_weights,
+            release_kda_prolog_nd_weights=release_prolog_weights,
+        )
+        with patch.dict(sys.modules, {"vllm_ascend.ops.kimi_kda": kda}):
             runner.profile_run()
         select.assert_called_once_with(64, self.config, batch_contains_decode=False, v2_prefill_ready=True)
         runner._dummy_run.assert_called_once_with(64, skip_attn=True, skip_eplb=True, is_profile=True)
         parent.profile_run.assert_called_once_with()
         release_weights.assert_called_once_with(runner.model)
         self.assertEqual(runner.mega_kda_nd_released_bytes, 1024)
+        release_prolog_weights.assert_called_once_with(runner.model)
+        self.assertEqual(runner.kda_prolog_nd_released_bytes, 512)
 
 
 if __name__ == "__main__":
