@@ -67,7 +67,7 @@ class DecodeBenchSharedConnector(DecodeBenchConnector):
     def bind_kv_cache_manager(self, kv_cache_manager):
         super().bind_kv_cache_manager(kv_cache_manager)
         coordinator = kv_cache_manager.coordinator
-        if coordinator.enable_partial_hash_hits and any(
+        if getattr(coordinator, "enable_partial_hash_hits", False) and any(
             isinstance(spec, SlidingWindowSpec)
             for group in kv_cache_manager.kv_cache_config.kv_cache_groups
             for spec in iter_layer_specs(group.kv_cache_spec)
