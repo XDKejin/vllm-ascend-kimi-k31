@@ -42,7 +42,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.decode_bench_connector import 
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import MambaSpec, SlidingWindowSpec, iter_layer_specs
 
-logger = init_logger(__name__)
+logger = init_logger("vllm.decode_bench_shared")
 
 if TYPE_CHECKING:
     from vllm.v1.request import Request
