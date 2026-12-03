@@ -107,3 +107,22 @@ class CapacityScheduler(AsyncScheduler):
     def _preempt_request(self, *args, **kwargs):
         self.trace.write(json.dumps({"t": time.monotonic(), "event": "preempt", "request": args[0].request_id}) + "\n")
         return super()._preempt_request(*args, **kwargs)
+
+
+class CapacityWorkerExtension:
+    """Read memory through a named worker RPC; no callable serialization."""
+
+    def capacity_memory(self):
+        import torch
+
+        free, total = torch.npu.mem_get_info()
+        return {
+            "rank": self.rank,
+            "free": free,
+            "total": total,
+            "allocated": torch.npu.memory_allocated(),
+            "reserved": torch.npu.memory_reserved(),
+            "kv_budget": getattr(self, "available_kv_cache_memory_bytes", None),
+            "weights": self.model_runner.model_memory_usage,
+            "initial_free": self.init_snapshot.free_memory,
+        }

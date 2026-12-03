@@ -120,22 +120,6 @@ def run_wave(llm, prompt, cfg, directory, batch, tokens, label):
     return report
 
 
-def worker_memory(worker):
-    import torch
-
-    free, total = torch.npu.mem_get_info()
-    return {
-        "rank": worker.rank,
-        "free": free,
-        "total": total,
-        "allocated": torch.npu.memory_allocated(),
-        "reserved": torch.npu.memory_reserved(),
-        "kv_budget": getattr(worker, "available_kv_cache_memory_bytes", None),
-        "weights": worker.model_runner.model_memory_usage,
-        "initial_free": worker.init_snapshot.free_memory,
-    }
-
-
 def main():
     from vllm import LLM
     from vllm_infer import build_llm_kwargs, build_token_prompts, load_config, load_seed_text
@@ -152,12 +136,13 @@ def main():
     directory.mkdir(parents=True, exist_ok=True)
     kwargs = build_llm_kwargs(cfg)
     kwargs["scheduler_cls"] = "capacity_probe.CapacityScheduler"
+    kwargs["worker_extension_cls"] = "capacity_probe.CapacityWorkerExtension"
     kwargs["async_scheduling"] = True
     kwargs["kv_transfer_config"]["kv_connector_extra_config"]["capacity_probe_dir"] = str(directory)
     (directory / "engine_kwargs.json").write_text(json.dumps(kwargs, indent=2))
     print("[capacity-engine] " + json.dumps(kwargs), flush=True)
     llm = LLM(**kwargs)
-    memory = llm.llm_engine.engine_core.collective_rpc(worker_memory)
+    memory = llm.llm_engine.engine_core.collective_rpc("capacity_memory")
     (directory / "rank_memory.json").write_text(json.dumps(memory, indent=2))
     layout = json.loads((directory / "layout.json").read_text())
     print("[capacity-layout] " + json.dumps(layout), flush=True)
