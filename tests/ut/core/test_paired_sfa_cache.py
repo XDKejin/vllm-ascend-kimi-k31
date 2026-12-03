@@ -638,3 +638,29 @@ def test_a3_int8_fp16_pages_preserve_tp16_recurrent_ownership():
         for spec in specs.values()
         if isinstance(spec, AscendSFAIndexerCacheSpec)
     )
+
+
+@pytest.mark.parametrize("dcp", [1, 8])
+def test_k3_swa_appends_private_planes_without_changing_target_layout(dcp):
+    config, specs, names = _bf16_dspark_engine_case(dcp, 896, 1024, {})
+    config.model_config.hf_config.model_type = "kimi_k3"
+    specs = {n: s for n, s in specs.items() if not isinstance(s, AscendSFAIndexerCacheSpec)}
+    target = {n: s for n, s in specs.items() if n not in names}
+    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.LBHNC
+    config.speculative_config.use_eagle_block_drop = lambda: False
+    config.speculative_config.use_eagle = lambda: False
+    target_groups = patch_kv_cache_utils._get_glm5_next_kv_cache_groups(config, target)
+    groups = patch_kv_cache_utils._get_glm5_next_kv_cache_groups(config, specs)
+    assert groups[:-1] == target_groups
+    assert groups[-1].layer_names == names
+    target_bytes = patch_kv_cache_utils._ascend_pool_bytes_per_block(target_groups)
+    draft_bytes = sum(specs[n].page_size_bytes for n in names)
+    pool_bytes = target_bytes + draft_bytes
+    assert patch_kv_cache_utils._ascend_pool_bytes_per_block(groups) == pool_bytes
+    plan = patch_kv_cache_utils._ascend_get_kv_cache_config_from_groups(config, groups, pool_bytes * 200)
+    assert plan.num_blocks == 200
+    draft_tensors = plan.kv_cache_tensors[-len(names) :]
+    assert draft_tensors[0].offset == target_bytes * plan.num_blocks
+    assert draft_tensors[-1].offset + draft_tensors[-1].layer_stride == pool_bytes * plan.num_blocks
+    scheduler = generate_scheduler_kv_cache_config([plan])
+    assert KVCacheSpecRegistry.get_manager_class(scheduler.kv_cache_groups[-1].kv_cache_spec) is SlidingWindowManager

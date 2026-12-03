@@ -320,6 +320,24 @@ def test_gqa_dspark_swa_page_selection(vllm_config, connector, cache_dtype, over
         assert marked["draft"].block_size == expected
 
 
+@pytest.mark.parametrize("model_type", ["kimi_k3", "kimi_k31"])
+@pytest.mark.parametrize("cache_dtype", ["auto", "int8"])
+def test_v2_gqa_draft_uses_configured_cache_block(vllm_config, model_type, cache_dtype):
+    vllm_config.use_v2_model_runner = True
+    vllm_config.model_config.hf_config.model_type = model_type
+    vllm_config.model_config.dtype = torch.bfloat16
+    vllm_config.parallel_config.prefill_context_parallel_size = 1
+    vllm_config.cache_config.cache_dtype = cache_dtype
+    vllm_config.cache_config.block_size = 896
+    vllm_config.kv_transfer_config = SimpleNamespace(
+        kv_connector="MooncakeConnectorV2", get_from_extra_config={"dspark_swa_block_size": 1792}.get
+    )
+    spec = SlidingWindowSpec(block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16, sliding_window=2048)
+    marked = attn_utils.mark_kimi_gqa_draft_specs(vllm_config, {"draft": spec}, ["draft"])
+    expected = 896 if model_type == "kimi_k3" or cache_dtype == "auto" else 128
+    assert marked["draft"].block_size == expected
+
+
 @pytest.mark.parametrize("scale_dtype", [torch.float16, torch.float32])
 @pytest.mark.parametrize("kernel_block_size", [64, 128])
 @pytest.mark.parametrize("dcp_size", [1, 8])
