@@ -30,8 +30,36 @@ def run_wave(llm, prompt, cfg, directory, batch, tokens, label):
     sampling = SamplingParams(max_tokens=tokens, ignore_eos=True, temperature=0, seed=1024, detokenize=False)
     trace_path = directory / "scheduler.jsonl"
     offset = trace_path.stat().st_size
+    engine = llm.llm_engine
+    original_step = engine.step
+    cursor = offset
+    stalled_steps = 0
+
+    def observed_step():
+        nonlocal cursor, stalled_steps
+        outputs = original_step()
+        if label.startswith("search"):
+            rows = read_trace(trace_path, cursor)
+            cursor = trace_path.stat().st_size
+            for row in rows:
+                if row.get("waiting", 0) and row.get("output_min", 0) >= 32:
+                    stalled_steps += 1
+                else:
+                    stalled_steps = 0
+                if row.get("event") == "preempt" or stalled_steps >= 16:
+                    # This is already an unsuccessful simultaneous-residency
+                    # probe. Abort through the frontend API rather than spend
+                    # the rest of the lease completing serial waves.
+                    engine.abort_request(list(engine.output_processor.request_states), internal=True)
+                    break
+        return outputs
+
+    engine.step = observed_step
     start = time.perf_counter()
-    outputs = llm.generate(prompts, sampling, use_tqdm=False)
+    try:
+        outputs = llm.generate(prompts, sampling, use_tqdm=False)
+    finally:
+        engine.step = original_step
     wall = time.perf_counter() - start
     rows = read_trace(trace_path, offset)
     steps = [row for row in rows if "running" in row]
@@ -102,6 +130,9 @@ def worker_memory(worker):
         "total": total,
         "allocated": torch.npu.memory_allocated(),
         "reserved": torch.npu.memory_reserved(),
+        "kv_budget": getattr(worker, "available_kv_cache_memory_bytes", None),
+        "weights": worker.model_runner.model_memory_usage,
+        "initial_free": worker.init_snapshot.free_memory,
     }
 
 
@@ -131,6 +162,7 @@ def main():
     layout = json.loads((directory / "layout.json").read_text())
     print("[capacity-layout] " + json.dumps(layout), flush=True)
     if args.profile_only:
+        llm.llm_engine.engine_core.shutdown()
         return
     prompt = build_token_prompts(
         llm.get_tokenizer(),
@@ -149,11 +181,13 @@ def main():
     candidate = min(prediction, maximum)
     low, high = 1, maximum + 1
     for index in range(10):
-        report = run_wave(llm, prompt, cfg, directory, candidate, 256, f"search{index}")
+        report = run_wave(
+            llm, prompt, cfg, directory, candidate, cfg["data_config"]["max_new_tokens"], f"search{index}"
+        )
         summary["waves"].append(report)
         if report["capacity_success"]:
             low, best = candidate, candidate
-            candidate = min(high - 1, candidate + 1) if high == maximum + 1 else (low + high) // 2
+            candidate = (low + high) // 2
         else:
             high = candidate
             candidate = (low + high) // 2
