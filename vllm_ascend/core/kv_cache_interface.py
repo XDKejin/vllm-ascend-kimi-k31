@@ -4,9 +4,9 @@
 from collections.abc import Iterable
 from copy import copy
 from dataclasses import dataclass, field, replace
-from typing import Self
 
 import torch
+from typing_extensions import Self
 from vllm.config import ModelConfig, VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
@@ -29,7 +29,7 @@ class AscendGQADraftFullAttentionSpec(FullAttentionSpec):
     """Full-history GQA cache owned by a Kimi DSpark draft."""
 
     is_draft: bool = field(default=True, init=False)
-    shared_page_size: int = 0
+    separate_block_pool: bool = False
 
     def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
         return cdiv(max_len, self.block_size)
@@ -43,7 +43,9 @@ class AscendGQADraftSlidingWindowSpec(SlidingWindowSpec):
     """Sliding-window GQA cache owned by a Kimi DSpark draft."""
 
     is_draft: bool = field(default=True, init=False)
-    shared_page_size: int = 0
+    separate_block_pool: bool = False
+    # The paired planner grants overlay only for matching native planes.
+    can_overlay_indexer: bool = field(default=False, compare=False)
 
     def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
         return cdiv(max_len, self.block_size)
@@ -393,16 +395,12 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
 
     The scheduler should treat this as a full-attention-compatible cache so it
     can share block ids with the MLA cache in the same UniformType group. The
-    indexer is a separate component. The SWA planner places it inside its
-    owner's MLA page; other planners retain the native component layout.
+    indexer retains its own physical cache region, separate from the MLA cache.
     """
 
     # v30 pool accounting has no model config argument. Preserve explicit
     # planner ownership through worker projection and dataclass replacements.
     is_paired_sfa: bool = field(default=False, compare=False)
-
-    # Whole MLA/indexer page stride; preserved when builders select kernel pages.
-    shared_page_size: int = 0
 
     is_draft: bool = field(default=False, compare=False)
 
@@ -451,7 +449,6 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
         cache_sparse_li_c8_set = set(spec.cache_sparse_li_c8 for spec in specs)
         cache_sparse_li_c4_set = set(spec.cache_sparse_li_c4 for spec in specs)
         sfa_dcp_replicated_indexer_size_set = set(spec.sfa_dcp_replicated_indexer_size for spec in specs)
-        shared_page_size_set = set(spec.shared_page_size for spec in specs)
         assert (
             len(cache_dtype_str_set) == 1
             and len(dtype_set) == 1
@@ -460,11 +457,10 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
             and len(cache_sparse_li_c8_set) == 1
             and len(cache_sparse_li_c4_set) == 1
             and len(sfa_dcp_replicated_indexer_size_set) == 1
-            and len(shared_page_size_set) == 1
         ), (
             "All SFA indexer cache layers in the same KV cache group must use "
-            "the same dtype, scale layout, quantization method, LI quant flags, "
-            "DCP replication size and shared page stride."
+            "the same dtype, scale layout, quantization method, LI quant flags "
+            "and DCP replication size."
         )
         return cls(
             block_size=specs[0].block_size,
@@ -477,7 +473,6 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
             cache_sparse_li_c8=cache_sparse_li_c8_set.pop(),
             cache_sparse_li_c4=cache_sparse_li_c4_set.pop(),
             sfa_dcp_replicated_indexer_size=sfa_dcp_replicated_indexer_size_set.pop(),
-            shared_page_size=shared_page_size_set.pop(),
         )
 
 

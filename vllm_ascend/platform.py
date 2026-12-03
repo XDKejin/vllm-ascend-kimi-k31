@@ -389,21 +389,6 @@ class NPUPlatform(Platform):
 
     @classmethod
     def _align_hybrid_block_size(cls, vllm_config: VllmConfig, backend_cls) -> None:
-        from vllm_ascend.core.kv_cache_interface import uses_kimi_gqa_draft
-
-        if (
-            getattr(vllm_config, "use_v2_model_runner", False)
-            and uses_kimi_gqa_draft(vllm_config)
-            and vllm_config.speculative_config.draft_model_config.get_sliding_window() is not None
-        ):
-            # The SWA planner pads all layer pages to max(MLA+indexer, KDA,
-            # SWA). Growing token blocks to cover a recurrent page here would
-            # override the requested PD geometry before that planner runs.
-            cache_config = vllm_config.cache_config
-            if cache_config.mamba_cache_mode == "align":
-                cache_config.mamba_block_size = cache_config.block_size
-            return
-
         if (
             vllm_config.model_config.use_mla
             and vllm_config.cache_config.cache_dtype in ("int8", "fp8")
