@@ -98,6 +98,7 @@ def run_wave(llm, prompt, cfg, directory, batch, tokens, label):
         preemptions=preemptions,
         shared_live_ids=shared,
         peak_running=max((r["running"] for r in steps), default=0),
+        peak_unique_live_ids=max((r["unique_live_ids"] for r in steps), default=0),
         min_free_blocks=min((r["free"] for r in steps), default=0),
         peak_group_blocks=[max((r["group_blocks_min_max_sum"][i][1] for r in steps), default=0) for i in range(5)],
         stable_steps=len(stable),
@@ -168,7 +169,9 @@ def main():
         cfg["data_config"]["input_max_len"],
         1,
     )
-    run_wave(llm, prompt, cfg, directory, 1, 64, "smoke")
+    calibration = run_wave(llm, prompt, cfg, directory, 1, cfg["data_config"]["max_new_tokens"], "calibration")
+    if not calibration["capacity_success"]:
+        raise RuntimeError("Single-request calibration did not complete")
     if args.fixed_batch:
         for label in ["warmup"] + [f"measured{i}" for i in range(args.repeats)]:
             run_wave(llm, prompt, cfg, directory, args.fixed_batch, cfg["data_config"]["max_new_tokens"], label)
@@ -176,7 +179,7 @@ def main():
         return
     block = kwargs["block_size"]
     length = cfg["data_config"]["input_max_len"]
-    per_request = math.ceil((length + 256 + 4) / (block * 8)) + 7
+    per_request = calibration["peak_unique_live_ids"]
     prediction = (layout["num_blocks"] - 1) // per_request
     maximum = kwargs["max_num_seqs"]
     print(
@@ -184,26 +187,40 @@ def main():
         f"per_request_estimate={per_request} prediction={prediction} max_seqs={maximum}",
         flush=True,
     )
-    summary = {"prediction_single_kda_state": prediction, "layout": layout, "waves": []}
+    summary = {
+        "prediction_single_kda_state": (layout["num_blocks"] - 1) // (math.ceil((length + 256 + 4) / (block * 8)) + 7),
+        "prediction_from_calibration": prediction,
+        "layout": layout,
+        "waves": [calibration],
+    }
     best = 0
     candidate = min(prediction, maximum)
-    low, high = 0, maximum + 1
-    for index in range(10):
+    low, high = 0, None
+    for index in range(20):
         report = run_wave(
             llm, prompt, cfg, directory, candidate, cfg["data_config"]["max_new_tokens"], f"search{index}"
         )
         summary["waves"].append(report)
         if report["capacity_success"]:
             low, best = candidate, candidate
-            candidate = (low + high) // 2
+            if candidate == maximum:
+                summary["limited_by_max_num_seqs"] = True
+                break
+            # Check the immediate neighbour before trying a much larger batch.
+            # A single-request peak predicts a useful start, but asynchronous
+            # request phases can make the actual capacity different.
+            candidate = low + 1 if high is None else (low + high) // 2
         else:
             high = candidate
             candidate = (low + high) // 2
         (directory / "summary.json").write_text(json.dumps(summary, indent=2))
-        if high - low <= 1 or candidate == best:
+        if (high is not None and high - low <= 1) or candidate == best:
             break
     if not best:
         raise RuntimeError("No successful capacity probe")
+    summary["first_failed_batch"] = high
+    if high is None and best != maximum:
+        raise RuntimeError("Capacity search ended without a tested boundary")
     # The output length is part of the capacity definition. Recheck the boundary
     # for the actual performance run, including SWA and KDA boundary changes.
     tokens = cfg["data_config"]["max_new_tokens"]
@@ -219,6 +236,8 @@ def main():
             report = run_wave(llm, prompt, cfg, directory, batch, tokens, f"measured{repeat}")
             summary["waves"].append(report)
             (directory / "summary.json").write_text(json.dumps(summary, indent=2))
+            if not report["capacity_success"]:
+                raise RuntimeError(f"Measured capacity run failed at batch={batch}")
     print(f"[capacity-complete] max_batch={best} prediction={prediction}", flush=True)
     llm.llm_engine.engine_core.shutdown()
 
