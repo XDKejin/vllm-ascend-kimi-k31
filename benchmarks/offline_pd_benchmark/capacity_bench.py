@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+import random
 import time
 import uuid
 from pathlib import Path
@@ -26,8 +27,17 @@ def run_wave(llm, prompt, cfg, directory, batch, tokens, label):
     # Preserve prefix-cache/Mamba align mode while preventing all cross-request
     # and cross-wave sharing, including the otherwise identical prompt tokens.
     salt = uuid.uuid4().hex
-    prompts = [dict(prompt, cache_salt=f"{salt}-{i}") for i in range(batch)]
+    tokenizer = llm.get_tokenizer()
+    specials = set(tokenizer.all_special_ids)
+    vocab = sorted(set(tokenizer.get_vocab().values()) - specials)
+    tails = random.Random(data_seed := cfg["data_config"]["seed"]).sample(vocab, batch)
+    prompts = []
+    for i, tail in enumerate(tails):
+        ids = list(prompt["prompt_token_ids"])
+        ids[-1] = tail
+        prompts.append({"prompt_token_ids": ids, "cache_salt": f"{salt}-{i}"})
     sampling = SamplingParams(max_tokens=tokens, ignore_eos=True, temperature=0, seed=1024, detokenize=False)
+    print(f"[capacity-start] label={label} batch={batch} outputs={tokens} tail_seed={data_seed}", flush=True)
     trace_path = directory / "scheduler.jsonl"
     offset = trace_path.stat().st_size
     engine = llm.llm_engine
@@ -95,6 +105,8 @@ def run_wave(llm, prompt, cfg, directory, batch, tokens, label):
         stable_tokens=stable_tokens,
         stable_tps=stable_tokens / stable_seconds if stable_seconds else None,
         trace_offset=offset,
+        prompt_tail_seed=data_seed,
+        prompt_tail_token_ids=tails,
     )
     (directory / f"{label}_b{batch}_o{tokens}.json").write_text(json.dumps(report, indent=2))
     print(
@@ -130,6 +142,7 @@ def main():
     parser.add_argument("--profile-only", action="store_true")
     parser.add_argument("--batches", type=int, nargs="*")
     parser.add_argument("--repeats", type=int, default=2)
+    parser.add_argument("--fixed-batch", type=int)
     args = parser.parse_args()
     cfg = load_config(args.config)
     directory = Path(args.output_dir)
@@ -156,15 +169,25 @@ def main():
         1,
     )
     run_wave(llm, prompt, cfg, directory, 1, 64, "smoke")
+    if args.fixed_batch:
+        for label in ["warmup"] + [f"measured{i}" for i in range(args.repeats)]:
+            run_wave(llm, prompt, cfg, directory, args.fixed_batch, cfg["data_config"]["max_new_tokens"], label)
+        llm.llm_engine.engine_core.shutdown()
+        return
     block = kwargs["block_size"]
     length = cfg["data_config"]["input_max_len"]
     per_request = math.ceil((length + 256 + 4) / (block * 8)) + 7
     prediction = (layout["num_blocks"] - 1) // per_request
     maximum = kwargs["max_num_seqs"]
+    print(
+        f"[capacity-search] block={block} input={length} blocks={layout['num_blocks']} "
+        f"per_request_estimate={per_request} prediction={prediction} max_seqs={maximum}",
+        flush=True,
+    )
     summary = {"prediction_single_kda_state": prediction, "layout": layout, "waves": []}
     best = 0
     candidate = min(prediction, maximum)
-    low, high = 1, maximum + 1
+    low, high = 0, maximum + 1
     for index in range(10):
         report = run_wave(
             llm, prompt, cfg, directory, candidate, cfg["data_config"]["max_new_tokens"], f"search{index}"
