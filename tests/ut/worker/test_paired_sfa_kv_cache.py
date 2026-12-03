@@ -523,12 +523,40 @@ def test_native_swa_rejects_a_state_larger_than_every_plane():
         kimi_swa_state_layout(spec, (1152 * 656, 1152 * 128, 1152 * 4))
 
 
-@pytest.mark.parametrize("quantized,block_size", [(False, 768), (True, 1280), (True, 1536)])
-def test_native_swa_replayssm_aliases_only_owned_indexer_ids(monkeypatch, vllm_config, quantized, block_size):
+def test_native_c8_eight_token_state_rejects_fragmented_1280_pages():
+    from vllm_ascend.models.kimi_k3.swa_cache import kimi_swa_state_layout
+
+    spec = MambaSpec(
+        block_size=1280,
+        shapes=((10, 4608), (12, 128, 128), *((12, 8, 128),) * 3),
+        dtypes=(torch.bfloat16, torch.float32, torch.float32, torch.float16, torch.float32),
+        mamba_cache_mode="align",
+    )
+    # Total bytes fit, but conv and the remaining replay tensors cannot fit
+    # together in the indexer plane after recurrent takes the MLA plane.
+    with pytest.raises(ValueError, match="Each state tensor must fit one plane"):
+        kimi_swa_state_layout(spec, (1280 * 656, 1280 * 128, 1280 * 4))
+
+
+@pytest.mark.parametrize(
+    "index_dtype,scale_dtype,query_len,block_size",
+    [
+        (torch.bfloat16, torch.float32, 4, 768),
+        (torch.bfloat16, torch.float32, 8, 768),
+        (torch.int8, torch.float16, 4, 1280),
+        (torch.int8, torch.float16, 8, 1408),
+        (torch.float8_e4m3fn, torch.float32, 4, 1280),
+        (torch.float8_e4m3fn, torch.float32, 8, 1408),
+    ],
+)
+def test_native_swa_replayssm_aliases_only_owned_indexer_ids(
+    monkeypatch, vllm_config, index_dtype, scale_dtype, query_len, block_size
+):
     from vllm_ascend.models.kimi_k3.swa_cache import kimi_swa_native_page_sizes, kimi_swa_state_layout
 
     main_name, index_name = "model.layers.3.attn", "model.layers.3.indexer.k_cache"
     state_name, draft_name = "model.layers.0.linear_attn", "draft.model.layers.93.attn"
+    quantized = index_dtype != torch.bfloat16
     main_dtype = torch.int8 if quantized else torch.bfloat16
     specs = {
         main_name: AscendMLAAttentionSpec(
@@ -542,14 +570,14 @@ def test_native_swa_replayssm_aliases_only_owned_indexer_ids(monkeypatch, vllm_c
             block_size=block_size,
             num_kv_heads=1,
             head_size=128,
-            dtype=main_dtype,
+            dtype=index_dtype,
             scale_dim=int(quantized),
-            scale_dtype=torch.float32,
+            scale_dtype=scale_dtype,
             cache_sparse_li_c8=quantized,
         ),
         state_name: MambaSpec(
             block_size=block_size,
-            shapes=((6, 4608), (12, 128, 128), (12, 4, 128), (12, 4, 128), (12, 4, 128)),
+            shapes=((query_len + 2, 4608), (12, 128, 128), *((12, query_len, 128),) * 3),
             dtypes=(torch.bfloat16, torch.float32, torch.float32, torch.float16, torch.float32),
             mamba_cache_mode="align",
         ),
@@ -589,12 +617,12 @@ def test_native_swa_replayssm_aliases_only_owned_indexer_ids(monkeypatch, vllm_c
     # stay separate: treating keys+scales as a packed page corrupts other IDs.
     for component in caches[index_name]:
         component[units : 2 * units].fill_(3)
-    before = [component[units : 2 * units].clone() for component in caches[index_name]]
+    before = [component[units : 2 * units].view(torch.uint8).clone() for component in caches[index_name]]
     for state in caches[state_name]:
         state[2].fill_(7)
         assert state.stride(0) > 0
     for component, expected in zip(caches[index_name], before):
-        assert torch.equal(component[units : 2 * units], expected)
+        assert torch.equal(component[units : 2 * units].view(torch.uint8), expected)
     for state in caches[state_name]:
         assert torch.all(state[2] == 7)
     pages = attn_utils.kimi_swa_page_views(plan, caches)
