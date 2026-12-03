@@ -389,6 +389,21 @@ class NPUPlatform(Platform):
 
     @classmethod
     def _align_hybrid_block_size(cls, vllm_config: VllmConfig, backend_cls) -> None:
+        from vllm_ascend.core.kv_cache_interface import is_kimi_k31_model_config, uses_kimi_gqa_draft
+
+        if (
+            uses_kimi_gqa_draft(vllm_config)
+            and not is_kimi_k31_model_config(vllm_config.model_config)
+            and vllm_config.speculative_config.draft_model_config.get_sliding_window() is not None
+        ):
+            # K3 pads its native target/recurrent pages in get_kv_cache_spec;
+            # the GQA draft owns separate planes. Generic alignment would
+            # grow the token block to cover the recurrent page a second time.
+            cache_config = vllm_config.cache_config
+            if cache_config.mamba_cache_mode == "align":
+                cache_config.mamba_block_size = cache_config.block_size
+            return
+
         if (
             vllm_config.model_config.use_mla
             and vllm_config.cache_config.cache_dtype in ("int8", "fp8")

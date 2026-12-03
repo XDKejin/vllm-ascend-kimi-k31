@@ -25,6 +25,10 @@ private contiguous K/V planes appended to the target backing. The planner
 accounts for those planes when calculating the shared pool capacity. MLA
 DSpark continues to use the existing mixed target/draft grouping.
 
+For K3 SWA, worker-side page padding covers recurrent state without growing
+the configured token block. Generic hybrid token-block alignment is skipped
+only for this V2 path; K3.1 retains its native platform alignment.
+
 SWA retains a separate sliding-window manager and can release expired window
 blocks. V2 uses the configured cache block size for packed draft pages; kernel
 block tables expand manager IDs to native attention pages. Verification widths

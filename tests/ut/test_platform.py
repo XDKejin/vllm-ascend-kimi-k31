@@ -7,6 +7,7 @@ import torch
 from vllm.config import CompilationConfig, DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.platforms import PlatformEnum
+from vllm.platforms.interface import Platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import AttentionSelectorConfig  # type: ignore
 from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
@@ -33,6 +34,40 @@ from vllm_ascend.utils import (
     AscendDeviceType,
     dsv4_skips_indexer_topk,
 )
+
+
+@pytest.mark.parametrize(
+    "model_type,window,use_v2,draft_mla,preserve",
+    [
+        ("kimi_linear", 2048, True, False, True),
+        ("kimi_k3", 2048, True, False, True),
+        ("kimi_linear", None, True, False, False),
+        ("kimi_linear", 2048, True, True, False),
+        ("kimi_linear", 2048, False, False, False),
+        ("kimi_k31", 2048, True, False, False),
+    ],
+)
+def test_k3_swa_preserves_native_block_alignment(model_type, window, use_v2, draft_mla, preserve):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            use_mla=True, hf_config=SimpleNamespace(model_type=model_type), hf_text_config=SimpleNamespace()
+        ),
+        cache_config=SimpleNamespace(
+            block_size=1664, mamba_block_size=None, mamba_cache_mode="align", cache_dtype="auto"
+        ),
+        use_v2_model_runner=use_v2,
+        speculative_config=SimpleNamespace(
+            method="dspark",
+            draft_model_config=SimpleNamespace(
+                architectures=["Qwen3DSparkModel"], use_mla=draft_mla, get_sliding_window=lambda: window
+            ),
+        ),
+    )
+    with patch.object(Platform, "_align_hybrid_block_size") as align:
+        NPUPlatform._align_hybrid_block_size(config, MagicMock())
+    assert align.call_count == (0 if preserve else 1)
+    assert config.cache_config.block_size == 1664
+    assert config.cache_config.mamba_block_size == (1664 if preserve else None)
 
 
 @pytest.mark.parametrize("block_size,interleave", [(768, 128), (768, 384), (768, 768), (1536, 768), (1536, 1536)])
