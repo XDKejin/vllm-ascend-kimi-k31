@@ -29,6 +29,11 @@ For K3 SWA, worker-side page padding covers recurrent state without growing
 the configured token block. Generic hybrid token-block alignment is skipped
 only for this V2 path; K3.1 retains its native platform alignment.
 
+Mooncake uses a common local prefix for both K3 and K3.1 GQA drafts. A deeper
+target-only hit cannot represent missing draft or recurrent state; reconciling
+the groups before remote lookup lets PD load that state instead of recomputing
+the prompt on a decode worker.
+
 SWA retains a separate sliding-window manager and can release expired window
 blocks. V2 uses the configured cache block size for packed draft pages; kernel
 block tables expand manager IDs to native attention pages. Verification widths
