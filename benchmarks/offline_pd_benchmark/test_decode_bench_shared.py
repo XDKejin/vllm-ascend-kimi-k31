@@ -4,12 +4,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from decode_bench_shared import DecodeBenchSharedConnector, DecodeBenchSharedWorker
 from vllm.distributed.kv_transfer.kv_connector.v1.decode_bench_connector import (
     DecodeBenchConnector,
 )
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, SlidingWindowSpec
-
-from decode_bench_shared import DecodeBenchSharedConnector, DecodeBenchSharedWorker
 
 
 def test_fill(device="cpu"):

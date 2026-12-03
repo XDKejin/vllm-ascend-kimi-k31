@@ -200,6 +200,13 @@ The runner preserves the lease's `ASCEND_RT_VISIBLE_DEVICES` and fails if a
 configured draft path is missing. Per-request acceptance metrics and fill
 counts are retained in the results and logs.
 
+An isolated source worktree also needs its matching compiled extension and
+`_cann_ops_custom/vendors` package. Source the installed vendor's
+`bin/set_env.bash` before Python starts so `ASCEND_CUSTOM_OPP_PATH` includes
+the required operators. K3.1 additionally needs the native SFA vendor used by
+the online service. On Ascend950, the generic optional custom-op switch is
+disabled; probe Kimi's explicitly loaded extension when checking required ops.
+
 - On a shared node, submit the benchmark through your site's scheduler (for
   example `qrun-next run --num-cards 8 -- ...`) rather than occupying the
   devices directly.
