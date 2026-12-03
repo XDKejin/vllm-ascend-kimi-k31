@@ -1,0 +1,64 @@
+# Synthetic-history TP8/DCP8 decode benchmark; generated text is not valid.
+model_name: kimi_k31_bf16_swa
+model_path: /home/models/Kimi-k31-112-expert-megakda
+draft_model_path: /home/q00948745/swa_dspark
+test_mode: decode_only
+output_dir: results
+warmup: false
+
+env:
+  VLLM_USE_V2_MODEL_RUNNER: "1"
+  TASK_QUEUE_ENABLE: "1"
+  HCCL_BUFFSIZE: "800"
+  HCCL_OP_EXPANSION_MODE: CCU_SCHED
+
+engine_config:
+  dtype: bfloat16
+  kv_cache_dtype: bfloat16
+  tokenizer_mode: kimi_k3
+  language_model_only: true
+  tensor_parallel_size: 8
+  enable_expert_parallel: true
+  decode_context_parallel_size: 8
+  # MLA 884736 + indexer 196608 = 1081344 B > ReplaySSM KDA 903168 B.
+  block_size: 768
+  cp_kv_cache_interleave_size: 768
+  max_model_len: 8192
+  max_num_seqs: 8
+  max_num_batched_tokens: 64
+  gpu_memory_utilization: 0.91
+  enable_prefix_caching: true
+  per_request_spec_decode_metrics: summary
+  attention_config:
+    indexer_kv_dtype: bf16
+  compilation_config:
+    cudagraph_mode: FULL_DECODE_ONLY
+    cudagraph_capture_sizes: [4, 16, 32]
+  additional_config:
+    multistream_overlap_shared_expert: true
+    enable_mlapo: true
+    enable_mega_kda_replayssm: true
+    mla_cache_mode: C16
+    ascend_compilation_config:
+      enable_npugraph_ex: true
+      enable_static_kernel: false
+      enable_super_kernel: false
+
+decode_bench:
+  fill_mean: 0.015
+  fill_std: 0.0
+speculative_config:
+  method: dspark
+  num_speculative_tokens: 3
+  draft_tensor_parallel_size: 8
+  rejection_sample_method: synthetic
+  synthetic_acceptance_length: 3.4
+  enforce_eager: false
+
+data_config:
+  dataset: default
+  input_max_len: 4096
+  max_new_tokens: 64
+  batch_size: 4
+  temperature: 0.0
+  ignore_eos: true

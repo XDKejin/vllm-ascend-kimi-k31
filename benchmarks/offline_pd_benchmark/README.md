@@ -174,6 +174,32 @@ OSL 1024, single wave, speculative decoding with synthetic acceptance 3.4):
 
 ## Notes
 
+### Kimi K3.1 BF16 KV with SWA DSpark
+
+`config/kimi_k31_bf16_swa_decode_only_8p.yaml` runs TP8/DCP8 with
+ReplaySSM, spec 3+1, a 768-token manager block and FULL_DECODE_ONLY graphs.
+The smaller `kimi_k31_bf16_swa_decode_smoke_8p.yaml` configuration uses four
+requests with ISL 4096 and OSL 64 for startup validation. Adjust both model
+paths before use, then run inside the container under the site's device lease:
+
+```bash
+DECODE_YAML=config/kimi_k31_bf16_swa_decode_only_8p.yaml bash run_bench.sh decode
+```
+
+Decode-only uses `kv_consumer` so the K3.1 graph and ReplaySSM configuration
+matches a disaggregated Decode node. It generates synthetic history and uses
+synthetic acceptance; its output text cannot validate model accuracy.
+
+The shared connector fills typed MLA, indexer, KDA and SWA components only
+for allocated manager block IDs. It expands each manager ID into the component's
+kernel rows while preserving physical padding. A full-attention prefix hit
+shares the MLA and its indexer; private retained KDA states and SWA windows are
+filled independently. State pre-copy runs after the synchronous fill.
+
+The runner preserves the lease's `ASCEND_RT_VISIBLE_DEVICES` and fails if a
+configured draft path is missing. Per-request acceptance metrics and fill
+counts are retained in the results and logs.
+
 - On a shared node, submit the benchmark through your site's scheduler (for
   example `qrun-next run --num-cards 8 -- ...`) rather than occupying the
   devices directly.

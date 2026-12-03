@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Offline prefill-only / decode-only performance baseline benchmark for vLLM (Ascend NPU).
 
 This script mirrors the cann-recipes-infer scheme: everything is driven by a
@@ -194,14 +193,7 @@ def build_llm_kwargs(cfg):
 
     if cfg["draft_model_path"]:
         if not os.path.isdir(cfg["draft_model_path"]):
-            # e.g. /mnt/share11 not mounted: degrade instead of crashing so the
-            # non-spec baseline still runs; numbers then exclude spec decoding.
-            print(
-                f"[engine] WARNING: draft_model_path "
-                f"{cfg['draft_model_path']} is not accessible, "
-                f"speculative decoding is DISABLED for this run"
-            )
-            cfg["draft_model_path"] = ""
+            raise FileNotFoundError(f"draft_model_path is not accessible: {cfg['draft_model_path']}")
         else:
             spec = dict(cfg["speculative_config"])
             spec.setdefault("model", cfg["draft_model_path"])
@@ -223,21 +215,16 @@ def build_llm_kwargs(cfg):
         engine["kv_transfer_config"] = {
             "kv_connector": "DecodeBenchSharedConnector",
             "kv_connector_module_path": "decode_bench_shared",
-            "kv_role": "kv_both",
+            "kv_role": "kv_consumer",
             "kv_connector_extra_config": {
                 "fill_mean": bench["fill_mean"],
                 "fill_std": bench["fill_std"],
             },
         }
-    if cfg["test_mode"] == "decode_shared_prefix":
-        # Online-equivalent prefix sharing: one real prefill populates the
-        # prefix cache; the measured batch then hits the shared blocks and
-        # decodes at full input_max_len context with only ~1 private block
-        # per request. NOTE: a kv_connector's external blocks bypass the
-        # block hash table, so dummy-fill + prefix_caching would NOT dedup.
-        if not engine.get("enable_prefix_caching"):
-            engine["enable_prefix_caching"] = True
-            print("[engine] decode_shared_prefix mode: force enable_prefix_caching=True")
+    if cfg["test_mode"] == "decode_shared_prefix" and not engine.get("enable_prefix_caching"):
+        # One real prefill populates the prefix reused by the measured batch.
+        engine["enable_prefix_caching"] = True
+        print("[engine] decode_shared_prefix mode: force enable_prefix_caching=True")
     if (
         cfg["test_mode"] in ("decode_only", "decode_shared_prefix")
         and "compilation_config" not in engine
@@ -559,7 +546,11 @@ def main():
     os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
     os.environ.setdefault("HCCL_CONNECT_TIMEOUT", "3600")
     os.environ.setdefault("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "3000")
-    os.environ["ASCEND_RT_VISIBLE_DEVICES"] = cfg["devices"]
+    if os.environ.get("QRUN_JOB_ID") and not os.environ.get("ASCEND_RT_VISIBLE_DEVICES"):
+        raise RuntimeError("qrun-next lease is missing ASCEND_RT_VISIBLE_DEVICES")
+    os.environ.setdefault("ASCEND_RT_VISIBLE_DEVICES", cfg["devices"])
+    cfg["devices"] = os.environ["ASCEND_RT_VISIBLE_DEVICES"]
+    print(f"[devices] ASCEND_RT_VISIBLE_DEVICES={cfg['devices']}")
     if args.profile:
         os.environ.setdefault("VLLM_TORCH_PROFILER_DIR", "./vllm_profile")
 
@@ -614,6 +605,15 @@ def main():
         cfg["_prefix_warmup_s"] = run_prefix_caching_pass(llm, prompt, cfg)
 
     outputs, wall = run_benchmark(llm, prompt, cfg, measured=True)
+    if len(outputs) != cfg["data_config"]["batch_size"] or any(
+        not output.outputs
+        or (
+            cfg["data_config"]["ignore_eos"]
+            and len(output.outputs[0].token_ids) != cfg["data_config"]["max_new_tokens"]
+        )
+        for output in outputs
+    ):
+        raise RuntimeError("Benchmark did not complete every request at the configured output length")
     report = summarize(outputs, cfg, wall)
     if cfg.get("_prefix_warmup_s") is not None:
         report["prefix_warmup_s"] = cfg["_prefix_warmup_s"]
@@ -637,7 +637,7 @@ def main():
     if tp > 1:
         try:
             clean_up()
-        except Exception as exc:  # frontend may not own the dist groups (=1)
+        except (RuntimeError, AssertionError) as exc:  # frontend may not own the dist groups
             print(f"[cleanup] skipped: {exc}")
 
 

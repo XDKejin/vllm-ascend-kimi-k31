@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """DecodeBenchSharedConnector: DecodeBenchConnector with intra-wave prefix
 sharing for hybrid (FA + Mamba/KDA-align) KV layouts, e.g. Kimi K3.
 
@@ -35,9 +34,15 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.decode_bench_connector import (
     DecodeBenchConnector,
+    DecodeBenchConnectorWorker,
 )
+from vllm.logger import init_logger
+from vllm.v1.kv_cache_interface import MambaSpec, SlidingWindowSpec, iter_layer_specs
+
+logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from vllm.v1.request import Request
@@ -45,6 +50,15 @@ if TYPE_CHECKING:
 
 class DecodeBenchSharedConnector(DecodeBenchConnector):
     """DecodeBenchConnector that supports hybrid prefix sharing."""
+
+    # ReplaySSM must copy the synthetic loaded state after start_load_kv,
+    # just as it does after a synchronous PD transfer.
+    requires_mamba_state_copy_after_load = True
+
+    def __init__(self, vllm_config, role, kv_cache_config):
+        super().__init__(vllm_config, role, kv_cache_config)
+        if self.connector_worker is not None:
+            self.connector_worker = DecodeBenchSharedWorker(vllm_config, kv_cache_config)
 
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
@@ -68,3 +82,92 @@ class DecodeBenchSharedConnector(DecodeBenchConnector):
             # the request is dummy-refilled instead.
             sched._filled_requests.discard(request.request_id)
         return super().get_num_new_matched_tokens(request, num_computed_tokens)
+
+    def update_state_after_alloc(self, request, blocks, num_external_tokens):
+        super().update_state_after_alloc(request, blocks, num_external_tokens)
+        if num_external_tokens:
+            pending = self.connector_scheduler._pending_fills[request.request_id]
+            selected = list(pending[0])
+            for group_id, group in enumerate(self.connector_scheduler.kv_cache_groups):
+                if any(
+                    isinstance(spec, (MambaSpec, SlidingWindowSpec)) for spec in iter_layer_specs(group.kv_cache_spec)
+                ):
+                    # The FA local hit does not imply a hit in sparse groups.
+                    # Fill their private retained window/checkpoints, including
+                    # rows preceding the FA suffix boundary. Shared hits are
+                    # already populated and must remain immutable.
+                    selected[group_id] = [
+                        block.block_id for block in blocks.blocks[group_id] if not block.is_null and block.ref_cnt == 1
+                    ]
+            pending = (tuple(selected), pending[1])
+            self.connector_scheduler._pending_fills[request.request_id] = pending
+            logger.info(
+                "Decode benchmark fill: request=%s local_tokens=%d external_tokens=%d blocks_per_group=%s",
+                request.request_id,
+                request.num_tokens - 1 - num_external_tokens,
+                num_external_tokens,
+                tuple(len(ids) for ids in pending[0]),
+            )
+
+
+class DecodeBenchSharedWorker(DecodeBenchConnectorWorker):
+    """Fill only allocated rows of typed, possibly padded cache components.
+
+    MLA, indexer and GQA views can expose several 128-token kernel pages per
+    manager block. KDA state tensors are also block-indexed. Rewriting a whole
+    tuple component would corrupt other requests and overlapping cache groups.
+    """
+
+    def __init__(self, vllm_config, kv_cache_config):
+        super().__init__(vllm_config, kv_cache_config)
+        self.num_blocks = kv_cache_config.num_blocks
+
+    def register_kv_caches(self, kv_caches):
+        super().register_kv_caches(kv_caches)
+        for group_id, names in self.group_to_layers.items():
+            for name in names:
+                if name not in kv_caches:
+                    raise ValueError(f"Missing benchmark cache: {name}")
+                cache = kv_caches[name]
+                components = (cache,) if isinstance(cache, torch.Tensor) else cache
+                if not isinstance(components, (tuple, list)) or not components:
+                    raise ValueError(f"Unsupported benchmark cache: {name}")
+                for tensor in components:
+                    if (
+                        not isinstance(tensor, torch.Tensor)
+                        or tensor.ndim == 0
+                        or tensor.shape[0] % self.num_blocks
+                        or tensor.shape[0] < self.num_blocks
+                    ):
+                        raise ValueError(f"Cache {name} has no integral manager-block axis")
+            sample = kv_caches[names[0]]
+            sample = (sample,) if isinstance(sample, torch.Tensor) else sample
+            logger.info(
+                "Decode benchmark cache: group=%d layers=%d manager_blocks=%d sample=%s shapes=%s strides=%s",
+                group_id,
+                len(names),
+                self.num_blocks,
+                names[0],
+                [tuple(t.shape) for t in sample],
+                [t.stride() for t in sample],
+            )
+
+    def _fill_blocks(self, group_idx, block_ids, num_tokens):
+        if not block_ids:
+            return
+        if min(block_ids) <= 0 or max(block_ids) >= self.num_blocks:
+            raise ValueError(f"Invalid benchmark manager block IDs: {block_ids}")
+        mean, std = (0.0, 0.0) if group_idx in self._zero_fill_group_ids else (self.fill_mean, self.fill_std)
+        for name in self.group_to_layers[group_idx]:
+            cache = self.kv_caches[name]
+            components = (cache,) if isinstance(cache, torch.Tensor) else cache
+            for tensor in components:
+                units = tensor.shape[0] // self.num_blocks
+                # Slice the typed component, preserving its physical page
+                # stride and the other owners' bytes in the same allocation.
+                for block_id in block_ids:
+                    rows = tensor.narrow(0, block_id * units, units)
+                    if std:
+                        rows.normal_(mean=mean, std=std)
+                    else:
+                        rows.fill_(mean)
