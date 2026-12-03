@@ -8,6 +8,8 @@ from pathlib import Path
 import torch
 import torch_npu  # noqa: F401
 
+import capacity_probe  # noqa: F401
+
 from vllm_ascend.device.device_op import A5DeviceAdaptor
 
 
