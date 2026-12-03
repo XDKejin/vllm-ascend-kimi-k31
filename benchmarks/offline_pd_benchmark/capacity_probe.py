@@ -102,6 +102,11 @@ class CapacityScheduler(AsyncScheduler):
             "running": len(requests),
             "waiting": len(self.waiting) + len(self.skipped_waiting),
             "scheduled": len(output.num_scheduled_tokens),
+            "scheduled_tokens": sum(output.num_scheduled_tokens.values()),
+            "query_tokens_min_max": [
+                min(output.num_scheduled_tokens.values(), default=0),
+                max(output.num_scheduled_tokens.values(), default=0),
+            ],
             "free": self.kv_cache_manager.block_pool.get_num_free_blocks(),
             "unique_live_ids": len(union),
             "group_blocks_min_max_sum": group_counts,

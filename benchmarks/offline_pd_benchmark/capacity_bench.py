@@ -44,9 +44,17 @@ def run_wave(llm, prompt, cfg, directory, batch, tokens, label):
     original_step = engine.step
     cursor = offset
     stalled_steps = 0
+    # Enqueue the entire burst before the asynchronous core starts executing.
+    # This makes capacity waves reproducible and avoids mixing partially added
+    # synthetic loads with requests already doing speculative decode.
+    engine.engine_core.call_utility("pause_scheduler", "keep", False)
+    paused = True
 
     def observed_step():
-        nonlocal cursor, stalled_steps
+        nonlocal cursor, stalled_steps, paused
+        if paused:
+            engine.engine_core.call_utility("resume_scheduler")
+            paused = False
         outputs = original_step()
         if label.startswith("search"):
             rows = read_trace(trace_path, cursor)
@@ -70,6 +78,8 @@ def run_wave(llm, prompt, cfg, directory, batch, tokens, label):
         outputs = llm.generate(prompts, sampling, use_tqdm=False)
     finally:
         engine.step = original_step
+        if paused:
+            engine.engine_core.call_utility("resume_scheduler")
     wall = time.perf_counter() - start
     rows = read_trace(trace_path, offset)
     steps = [row for row in rows if "running" in row]
@@ -108,6 +118,7 @@ def run_wave(llm, prompt, cfg, directory, batch, tokens, label):
         trace_offset=offset,
         prompt_tail_seed=data_seed,
         prompt_tail_token_ids=tails,
+        batch_admission_barrier=True,
     )
     (directory / f"{label}_b{batch}_o{tokens}.json").write_text(json.dumps(report, indent=2))
     print(
