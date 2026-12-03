@@ -1,0 +1,185 @@
+"""Independent-history capacity search and stable decode A/B measurement."""
+
+import argparse
+import json
+import math
+import time
+import uuid
+from pathlib import Path
+
+from capacity_probe import enable_synthetic_pd_layout
+
+# multiprocessing spawn executes this module in every engine/worker process.
+enable_synthetic_pd_layout()
+
+
+def read_trace(path, offset):
+    with path.open() as stream:
+        stream.seek(offset)
+        return [json.loads(line) for line in stream if line.strip()]
+
+
+def run_wave(llm, prompt, cfg, directory, batch, tokens, label):
+    from vllm import SamplingParams
+    from vllm_infer import summarize
+
+    # Preserve prefix-cache/Mamba align mode while preventing all cross-request
+    # and cross-wave sharing, including the otherwise identical prompt tokens.
+    salt = uuid.uuid4().hex
+    prompts = [dict(prompt, cache_salt=f"{salt}-{i}") for i in range(batch)]
+    sampling = SamplingParams(max_tokens=tokens, ignore_eos=True, temperature=0, seed=1024, detokenize=False)
+    trace_path = directory / "scheduler.jsonl"
+    offset = trace_path.stat().st_size
+    start = time.perf_counter()
+    outputs = llm.generate(prompts, sampling, use_tqdm=False)
+    wall = time.perf_counter() - start
+    rows = read_trace(trace_path, offset)
+    steps = [row for row in rows if "running" in row]
+    preemptions = sum(row.get("event") == "preempt" for row in rows)
+    stable = [
+        row
+        for row in steps
+        if row["running"] == batch
+        and row["scheduled"] == batch
+        and row["waiting"] == 0
+        and row["output_min"] >= 32
+        and row["output_max"] < tokens - 8
+    ]
+    stable_seconds = stable[-1]["t"] - stable[0]["t"] if len(stable) > 1 else 0
+    stable_tokens = stable[-1]["output_sum"] - stable[0]["output_sum"] if len(stable) > 1 else 0
+    complete = len(outputs) == batch and all(len(o.outputs[0].token_ids) == tokens for o in outputs)
+    shared = any(row["unique_live_ids"] != sum(x[2] for x in row["group_blocks_min_max_sum"]) for row in steps)
+    successful = complete and preemptions == 0 and len(stable) >= 4 and not shared
+    wave_cfg = json.loads(json.dumps(cfg))
+    wave_cfg["data_config"].update(batch_size=batch, max_new_tokens=tokens)
+    report = summarize(outputs, wave_cfg, wall)
+    report.update(
+        label=label,
+        capacity_success=successful,
+        complete=complete,
+        preemptions=preemptions,
+        shared_live_ids=shared,
+        peak_running=max((r["running"] for r in steps), default=0),
+        min_free_blocks=min((r["free"] for r in steps), default=0),
+        peak_group_blocks=[max((r["group_blocks_min_max_sum"][i][1] for r in steps), default=0) for i in range(5)],
+        stable_steps=len(stable),
+        stable_seconds=stable_seconds,
+        stable_tokens=stable_tokens,
+        stable_tps=stable_tokens / stable_seconds if stable_seconds else None,
+        trace_offset=offset,
+    )
+    (directory / f"{label}_b{batch}_o{tokens}.json").write_text(json.dumps(report, indent=2))
+    print(
+        "[capacity-wave] "
+        + json.dumps(
+            {
+                k: report[k]
+                for k in (
+                    "label",
+                    "batch_size",
+                    "capacity_success",
+                    "peak_running",
+                    "preemptions",
+                    "min_free_blocks",
+                    "peak_group_blocks",
+                    "stable_tps",
+                    "wall_time_s",
+                )
+            }
+        ),
+        flush=True,
+    )
+    return report
+
+
+def worker_memory(worker):
+    import torch
+
+    free, total = torch.npu.mem_get_info()
+    return {
+        "rank": worker.rank,
+        "free": free,
+        "total": total,
+        "allocated": torch.npu.memory_allocated(),
+        "reserved": torch.npu.memory_reserved(),
+    }
+
+
+def main():
+    from vllm import LLM
+    from vllm_infer import build_llm_kwargs, build_token_prompts, load_config, load_seed_text
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--profile-only", action="store_true")
+    parser.add_argument("--batches", type=int, nargs="*")
+    parser.add_argument("--repeats", type=int, default=2)
+    args = parser.parse_args()
+    cfg = load_config(args.config)
+    directory = Path(args.output_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    kwargs = build_llm_kwargs(cfg)
+    kwargs["scheduler_cls"] = "capacity_probe.CapacityScheduler"
+    kwargs["async_scheduling"] = True
+    kwargs["kv_transfer_config"]["kv_connector_extra_config"]["capacity_probe_dir"] = str(directory)
+    (directory / "engine_kwargs.json").write_text(json.dumps(kwargs, indent=2))
+    print("[capacity-engine] " + json.dumps(kwargs), flush=True)
+    llm = LLM(**kwargs)
+    memory = llm.llm_engine.engine_core.collective_rpc(worker_memory)
+    (directory / "rank_memory.json").write_text(json.dumps(memory, indent=2))
+    layout = json.loads((directory / "layout.json").read_text())
+    print("[capacity-layout] " + json.dumps(layout), flush=True)
+    if args.profile_only:
+        return
+    prompt = build_token_prompts(
+        llm.get_tokenizer(),
+        load_seed_text(cfg["data_config"]["dataset"]),
+        cfg["data_config"]["input_max_len"],
+        1,
+    )
+    run_wave(llm, prompt, cfg, directory, 1, 64, "smoke")
+    block = kwargs["block_size"]
+    length = cfg["data_config"]["input_max_len"]
+    per_request = math.ceil((length + 256 + 4) / (block * 8)) + 7
+    prediction = (layout["num_blocks"] - 1) // per_request
+    maximum = kwargs["max_num_seqs"]
+    summary = {"prediction_single_kda_state": prediction, "layout": layout, "waves": []}
+    best = 0
+    candidate = min(prediction, maximum)
+    low, high = 1, maximum + 1
+    for index in range(10):
+        report = run_wave(llm, prompt, cfg, directory, candidate, 256, f"search{index}")
+        summary["waves"].append(report)
+        if report["capacity_success"]:
+            low, best = candidate, candidate
+            candidate = min(high - 1, candidate + 1) if high == maximum + 1 else (low + high) // 2
+        else:
+            high = candidate
+            candidate = (low + high) // 2
+        (directory / "summary.json").write_text(json.dumps(summary, indent=2))
+        if high - low <= 1 or candidate == best:
+            break
+    if not best:
+        raise RuntimeError("No successful capacity probe")
+    # The output length is part of the capacity definition. Recheck the boundary
+    # for the actual performance run, including SWA and KDA boundary changes.
+    tokens = cfg["data_config"]["max_new_tokens"]
+    while best:
+        warmup = run_wave(llm, prompt, cfg, directory, best, tokens, "warmup")
+        summary["waves"].append(warmup)
+        if warmup["capacity_success"]:
+            break
+        best -= 1
+    summary["max_batch"] = best
+    for batch in sorted(set([best] + (args.batches or []))):
+        for repeat in range(args.repeats):
+            report = run_wave(llm, prompt, cfg, directory, batch, tokens, f"measured{repeat}")
+            summary["waves"].append(report)
+            (directory / "summary.json").write_text(json.dumps(summary, indent=2))
+    print(f"[capacity-complete] max_batch={best} prediction={prediction}", flush=True)
+    llm.llm_engine.engine_core.shutdown()
+
+
+if __name__ == "__main__":
+    main()
