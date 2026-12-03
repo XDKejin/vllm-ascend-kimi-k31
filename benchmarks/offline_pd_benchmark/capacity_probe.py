@@ -44,17 +44,26 @@ class CapacityScheduler(AsyncScheduler):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        from vllm.v1.core.kv_cache_utils import _pool_bytes_per_block
-
         extra = self.vllm_config.kv_transfer_config.kv_connector_extra_config
         self.probe_dir = Path(extra["capacity_probe_dir"])
         self.probe_dir.mkdir(parents=True, exist_ok=True)
         config = self.kv_cache_config
+        # Scheduler projection unwraps UniformType specs but retains every
+        # component name. Derive physical bytes from the raw descriptors;
+        # summing projected names would count MLA/indexer slots twice.
+        backing_sizes = {t.size for t in config.kv_cache_tensors}
+        if len(backing_sizes) != 1:
+            raise ValueError("Capacity probe expects one packed raw backing")
+        allocated = backing_sizes.pop()
         layout = {
             "num_blocks": config.num_blocks,
-            "bytes_per_block": _pool_bytes_per_block(config.kv_cache_groups),
+            "bytes_per_block": allocated // config.num_blocks,
             # Packed descriptors are overlapping views of one raw backing.
-            "allocated_bytes": config.num_blocks * _pool_bytes_per_block(config.kv_cache_groups),
+            "allocated_bytes": allocated,
+            "descriptors": [
+                {"layers": t.layers, "offset": t.offset, "layer_stride": t.layer_stride, "block_stride": t.block_stride}
+                for t in config.kv_cache_tensors
+            ],
             "groups": [
                 {
                     "layers": g.layer_names,
