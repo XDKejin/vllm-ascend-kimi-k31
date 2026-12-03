@@ -393,15 +393,16 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
 
     The scheduler should treat this as a full-attention-compatible cache so it
     can share block ids with the MLA cache in the same UniformType group. The
-    indexer is a separate component. The SWA planner places it inside its
-    owner's MLA page; other planners retain the native component layout.
+    indexer is a separate component. SWA uses native component planes, with
+    KDA states sharing their storage at disjoint live BlockPool IDs.
     """
 
     # v30 pool accounting has no model config argument. Preserve explicit
     # planner ownership through worker projection and dataclass replacements.
     is_paired_sfa: bool = field(default=False, compare=False)
 
-    # Whole MLA/indexer page stride; preserved when builders select kernel pages.
+    # Whole logical MLA/indexer page cost. Native components may occupy
+    # separate planes; retain this accounting through kernel-page selection.
     shared_page_size: int = 0
 
     is_draft: bool = field(default=False, compare=False)

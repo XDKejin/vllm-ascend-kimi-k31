@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
-"""One padded page and BlockPool for Kimi MLA/indexer, KDA and SWA."""
+"""One BlockPool with native MLA/indexer planes for Kimi SWA DSpark."""
 
 import math
 from dataclasses import replace
@@ -31,8 +31,76 @@ def _layer_spec(group, name):
     return spec.kv_cache_specs[name] if isinstance(spec, UniformTypeKVCacheSpecs) else spec
 
 
+def kimi_swa_native_page_sizes(groups):
+    """Bytes per ID in each native plane, including separate quantization scales.
+
+    Keeping quantized indexer keys and scales separate is essential: a KDA
+    state must alias the same IDs in each plane, not a fictitious packed page.
+    K3 without an indexer retains its existing single-page layout.
+    """
+    specs = [
+        s
+        for g in groups
+        for s in (
+            g.kv_cache_spec.kv_cache_specs.values()
+            if isinstance(g.kv_cache_spec, UniformTypeKVCacheSpecs)
+            else (g.kv_cache_spec,)
+        )
+    ]
+    indexer = next((s for s in specs if isinstance(s, AscendSFAIndexerCacheSpec) and s.is_paired_sfa), None)
+    if indexer is None or not indexer.shared_page_size:
+        return ()
+    main = next(s for s in specs if isinstance(s, AscendMLAAttentionSpec) and not s.is_draft)
+    rows = indexer.block_size * indexer.num_kv_heads
+    sizes = [main.real_page_size_bytes, rows * indexer.head_size * get_dtype_size(indexer.dtype)]
+    if indexer.scale_dim:
+        sizes.append(rows * indexer.scale_dim * get_dtype_size(indexer.scale_dtype))
+    spare = indexer.shared_page_size - sum(sizes)
+    if spare < 0:
+        raise ValueError("Kimi native planes exceed the shared logical page")
+    if spare:
+        sizes.append(spare)
+    return tuple(sizes)
+
+
+def kimi_swa_state_layout(spec, page_sizes):
+    """Place whole state tensors in native planes; never split a tensor row.
+
+    Prefer conv/checkpoint in MLA and ReplaySSM records in indexer. C8 may
+    also put conv in indexer, since its MLA page is smaller than BF16's.
+    """
+    sizes = [cdiv(math.prod(shape) * get_dtype_size(dtype), 32) * 32 for shape, dtype in zip(spec.shapes, spec.dtypes)]
+    used = [0] * len(page_sizes)
+    placements = []
+
+    def place(index):
+        if index == len(sizes):
+            return True
+        order = list(range(len(page_sizes)))
+        if index >= 2:
+            order = order[1:] + order[:1]
+        for plane in order:
+            offset = used[plane]
+            if offset + sizes[index] > page_sizes[plane]:
+                continue
+            used[plane] += sizes[index]
+            placements.append((plane, offset))
+            if place(index + 1):
+                return True
+            placements.pop()
+            used[plane] = offset
+        return False
+
+    if not place(0):
+        raise ValueError(
+            f"Kimi KDA components {sizes} do not fit native MLA/indexer planes {page_sizes}; "
+            "increase --block-size. Each state tensor must fit one plane."
+        )
+    return tuple(placements)
+
+
 def kimi_swa_cache_groups(config, specs):
-    """Pair MLA/indexer before padding all physical layer pages to one size."""
+    """Pair MLA/indexer ownership and account for complete logical pages."""
     if config.scheduler_config.disable_hybrid_kv_cache_manager:
         raise ValueError("Kimi SWA DSpark requires the hybrid KV cache manager")
     draft = {n: s for n, s in specs.items() if is_kimi_gqa_draft_spec(s)}
@@ -80,6 +148,15 @@ def kimi_swa_cache_groups(config, specs):
     normalized.update((n, replace(s, shared_page_size=page)) for n, s in indexer.items())
     normalized.update((n, replace(s, page_size_padded=page)) for n, s in recurrent.items())
     normalized.update((n, replace(s, page_size_padded=page, shared_page_size=page)) for n, s in draft.items())
+    if indexer:
+        geometries = {(s.head_size, s.dtype, s.scale_dim, s.scale_dtype) for s in indexer.values()}
+        if len(indexer) != len(main) or len({raw(s) for s in main.values()}) != 1 or len(geometries) != 1:
+            raise ValueError("Native Kimi SWA requires uniform MLA/indexer pairs")
+        normalized.update(
+            (n, replace(s, is_paired_sfa=True))
+            for n, s in normalized.items()
+            if isinstance(s, AscendSFAIndexerCacheSpec)
+        )
     specs.update(normalized)
     ordered_main = sorted(main, key=extract_layer_index)
     full = {}
@@ -96,6 +173,13 @@ def kimi_swa_cache_groups(config, specs):
     if groups is None:
         raise ValueError("Kimi MLA/indexer components must share full-history ownership")
     groups = append_kimi_gqa_draft_groups(groups, {n: normalized[n] for n in sorted(draft)})
+    native_pages = kimi_swa_native_page_sizes(groups)
+    if native_pages:
+        for spec in set(normalized[n] for n in recurrent):
+            kimi_swa_state_layout(spec, native_pages)
+        if any(raw(spec) > native_pages[0] for spec in draft.values()):
+            raise ValueError("SWA K/V must fit the native MLA plane")
+        logger.info("Kimi SWA native planes: bytes/ID=%s; KDA states alias native planes", native_pages)
     logger.info(
         "Kimi SWA shared cache: block=%d, bytes/page=%d, MLA pages=%d, indexer components=%d, group layers=%s",
         block_size,
@@ -110,9 +194,9 @@ def kimi_swa_cache_groups(config, specs):
 def kimi_swa_cache_layout(groups):
     """Return the common page, slot count and (slot, kernel-byte-offset) per component.
 
-    Each manager page contains native kernel pages. Within each kernel page,
-    MLA and its indexer occupy adjacent components; other groups reuse the
-    entire manager page at disjoint live BlockPool IDs.
+    Indexer-bearing K3.1 groups retain separate native planes. The offsets
+    identify component ownership; native allocation resolves the plane bases.
+    K3 without an indexer retains its padded kernel-page layout.
     """
     page = next(g.kv_cache_spec.shared_page_size for g in groups if getattr(g.kv_cache_spec, "shared_page_size", 0))
     placements = {}
@@ -175,16 +259,25 @@ def kimi_swa_cache_config(config, groups, available_memory):
         size,
         config.parallel_config.decode_context_parallel_size,
     )
-    tensors = [
-        KVCacheTensor(
-            size=size,
-            layers=[name],
-            offset=slot * num_blocks * page + offset,
-            layer_stride=num_blocks * page,
-            block_stride=page,
+    native_pages = kimi_swa_native_page_sizes(groups)
+    tensors = []
+    for name, (slot, offset) in placements.items():
+        stride = page
+        if native_pages:
+            # Indexer has native component-major key/scale planes. Mamba's
+            # descriptor locates the MLA plane; its state-specific addresses
+            # are resolved by the worker using kimi_swa_state_layout.
+            stride = sum(native_pages[1:]) if offset else native_pages[0]
+            offset = native_pages[0] * num_blocks if offset else 0
+        tensors.append(
+            KVCacheTensor(
+                size=size,
+                layers=[name],
+                offset=slot * num_blocks * page + offset,
+                layer_stride=num_blocks * stride,
+                block_stride=stride,
+            )
         )
-        for name, (slot, offset) in placements.items()
-    ]
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,

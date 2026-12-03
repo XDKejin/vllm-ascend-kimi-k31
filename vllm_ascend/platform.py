@@ -396,8 +396,8 @@ class NPUPlatform(Platform):
             and uses_kimi_gqa_draft(vllm_config)
             and vllm_config.speculative_config.draft_model_config.get_sliding_window() is not None
         ):
-            # The SWA planner pads all layer pages to max(MLA+indexer, KDA,
-            # SWA). Growing token blocks to cover a recurrent page here would
+            # The SWA planner accounts for max(MLA+indexer, KDA, SWA), keeping
+            # native component planes. Growing token blocks here would
             # override the requested PD geometry before that planner runs.
             cache_config = vllm_config.cache_config
             if cache_config.mamba_cache_mode == "align":

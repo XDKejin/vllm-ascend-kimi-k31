@@ -499,17 +499,109 @@ def make_bf16_swa_cache(config, monkeypatch, page, *, budget=0):
     return plan, attn_groups, caches, indexers, drafts
 
 
-def test_shared_sfa_pages_require_stride_compatibility(monkeypatch, vllm_config):
+def test_shared_sfa_uses_native_pages_without_repacking(monkeypatch, vllm_config):
     from vllm_ascend.device.device_op import _sfa_paired_pages
 
     plan, groups, caches, _, _ = make_bf16_swa_cache(vllm_config, monkeypatch, page=896)
     for name in groups[0].layer_names:
         k, rope = caches[name]
         pages = _sfa_paired_pages(k, rope)
-        assert pages is None  # Native paired-page ABI has no indexer/padding stride.
+        assert pages is not None
+        assert pages.is_contiguous()
         assert k.shape == (plan.num_blocks * 7, BLOCK_SIZE, 1, 512)
-        assert k.stride(0) * k.element_size() == BLOCK_SIZE * 704 * 2
+        assert k.stride(0) * k.element_size() == BLOCK_SIZE * 576 * 2
         assert rope.data_ptr() == k.data_ptr() + BLOCK_SIZE * 512 * k.element_size()
+
+
+def test_native_swa_rejects_a_state_larger_than_every_plane():
+    from vllm_ascend.models.kimi_k3.swa_cache import kimi_swa_state_layout
+
+    spec = MambaSpec(block_size=1152, shapes=((12, 128, 128),), dtypes=(torch.float32,), mamba_cache_mode="align")
+    # The sum fits, but one recurrent tensor cannot straddle the native MLA
+    # and quantized indexer planes without changing the operator's ABI.
+    with pytest.raises(ValueError, match="Each state tensor must fit one plane"):
+        kimi_swa_state_layout(spec, (1152 * 656, 1152 * 128, 1152 * 4))
+
+
+@pytest.mark.parametrize("quantized,block_size", [(False, 768), (True, 1280), (True, 1536)])
+def test_native_swa_replayssm_aliases_only_owned_indexer_ids(monkeypatch, vllm_config, quantized, block_size):
+    from vllm_ascend.models.kimi_k3.swa_cache import kimi_swa_native_page_sizes, kimi_swa_state_layout
+
+    main_name, index_name = "model.layers.3.attn", "model.layers.3.indexer.k_cache"
+    state_name, draft_name = "model.layers.0.linear_attn", "draft.model.layers.93.attn"
+    main_dtype = torch.int8 if quantized else torch.bfloat16
+    specs = {
+        main_name: AscendMLAAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=656 if quantized else 576,
+            dtype=main_dtype,
+            cache_sparse_sfa_c8=quantized,
+        ),
+        index_name: AscendSFAIndexerCacheSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=main_dtype,
+            scale_dim=int(quantized),
+            scale_dtype=torch.float32,
+            cache_sparse_li_c8=quantized,
+        ),
+        state_name: MambaSpec(
+            block_size=block_size,
+            shapes=((6, 4608), (12, 128, 128), (12, 4, 128), (12, 4, 128), (12, 4, 128)),
+            dtypes=(torch.bfloat16, torch.float32, torch.float32, torch.float16, torch.float32),
+            mamba_cache_mode="align",
+        ),
+        draft_name: AscendGQADraftSlidingWindowSpec(
+            block_size=block_size,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.bfloat16,
+            sliding_window=2048,
+        ),
+    }
+    vllm_config.cache_config.cache_dtype = "int8" if quantized else "auto"
+    vllm_config.compilation_config = SimpleNamespace(
+        static_forward_context={
+            main_name: SimpleNamespace(impl=SimpleNamespace(use_flashmla=False)),
+        }
+    )
+    groups = kimi_swa_cache_groups(vllm_config, specs)
+    plan = kimi_swa_cache_config(vllm_config, groups, 0)
+    page_sizes = kimi_swa_native_page_sizes(groups)
+    locations = kimi_swa_state_layout(specs[state_name], page_sizes)
+    assert all(plane == 1 for plane, _ in locations[2:])
+    assert locations[0][0] == int(quantized and block_size == 1280)
+    raw = attn_utils._allocate_kv_cache(plan, {}, torch.device("cpu"))
+    attn_groups = [
+        AttentionGroup(AscendSFABackend, [main_name], specs[main_name], 0),
+        AttentionGroup(AscendSFAIndexerBackend, [index_name], specs[index_name], 0),
+        AttentionGroup(AscendAttentionBackend, [state_name], specs[state_name], 1),
+        AttentionGroup(AscendAttentionBackend, [draft_name], specs[draft_name], 2),
+    ]
+    monkeypatch.setattr(attn_utils, "_get_attention_kv_cache_dims", lambda *_: (512, 64))
+    caches = attn_utils._reshape_kv_cache_v2(
+        attn_groups, raw, vllm_config.cache_config.cache_dtype, [128, block_size, 128], {}, plan
+    )
+    units = block_size // 128
+    # Target owns ID1, KDA owns ID2. A quantized indexer's scale plane must
+    # stay separate: treating keys+scales as a packed page corrupts other IDs.
+    for component in caches[index_name]:
+        component[units : 2 * units].fill_(3)
+    before = [component[units : 2 * units].clone() for component in caches[index_name]]
+    for state in caches[state_name]:
+        state[2].fill_(7)
+        assert state.stride(0) > 0
+    for component, expected in zip(caches[index_name], before):
+        assert torch.equal(component[units : 2 * units], expected)
+    for state in caches[state_name]:
+        assert torch.all(state[2] == 7)
+    pages = attn_utils.kimi_swa_page_views(plan, caches)
+    snapshots = [p.clone() for p in pages]
+    copy_kv_cache_blocks_inplace(pages, NUM_BLOCKS, [KVCacheBlockCopy(2, 3)])
+    assert all(torch.all(state[3] == 7) for state in caches[state_name])
+    assert all(torch.equal(p[1], before[1]) for p, before in zip(pages, snapshots))
 
 
 @pytest.mark.parametrize("layout", ["HND", "NHD"])

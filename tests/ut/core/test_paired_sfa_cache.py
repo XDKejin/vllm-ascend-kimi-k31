@@ -302,7 +302,7 @@ def test_legacy_shared_pool_engine_plan(monkeypatch, dcp, block_size, batch, bud
         assert getattr(plan, "block_pool_ids", None) is None
         spec = plan.kv_cache_groups[-1].kv_cache_spec
         assert spec.shared_page_size == block_size * 704 * 2
-        assert all(t.block_stride == spec.shared_page_size for t in plan.kv_cache_tensors)
+        assert {t.block_stride for t in plan.kv_cache_tensors} == {block_size * 1152, block_size * 256}
         page = 24 * block_size * (576 + 128) * 2
         assert plan.num_blocks == budget // page
         assert {tensor.size for tensor in plan.kv_cache_tensors} == {plan.num_blocks * page}

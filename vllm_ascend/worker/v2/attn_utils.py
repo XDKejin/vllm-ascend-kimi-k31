@@ -105,6 +105,8 @@ from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cach
 from vllm_ascend.models.kimi_k3.swa_cache import (
     KIMI_CACHE_KERNEL_BLOCK_SIZE,
     kimi_swa_cache_layout,
+    kimi_swa_native_page_sizes,
+    kimi_swa_state_layout,
     uses_kimi_swa_cache,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
@@ -1040,6 +1042,37 @@ def _reshape_kimi_swa_component(
 def kimi_swa_page_views(kv_cache_config: KVCacheConfig, caches: dict[str, Any]) -> list[torch.Tensor]:
     """Whole shared layer slots for CoW: copy each physical page exactly once."""
     page, _, placements = kimi_swa_cache_layout(kv_cache_config.kv_cache_groups)
+    native_pages = kimi_swa_native_page_sizes(kv_cache_config.kv_cache_groups)
+    if native_pages:
+        specs = _get_layer_kv_cache_specs(kv_cache_config)
+        pages = {}
+        count = kv_cache_config.num_blocks
+        for name, (slot, _) in placements.items():
+            if slot in pages:
+                continue
+            spec = specs[name]
+            cache = caches[name]
+            first = cache[0] if isinstance(cache, (tuple, list)) else cache
+            component_offset = 0
+            if isinstance(spec, AscendSFAIndexerCacheSpec):
+                component_offset = native_pages[0] * count
+            elif isinstance(spec, MambaSpec):
+                plane, offset = kimi_swa_state_layout(spec, native_pages)[0]
+                component_offset = sum(native_pages[:plane]) * count + offset
+            base = first.storage_offset() * first.element_size() - component_offset
+            views = []
+            for stride in native_pages:
+                views.append(
+                    torch.as_strided(
+                        first.view(torch.uint8),
+                        size=(count, stride),
+                        stride=(stride, 1),
+                        storage_offset=base,
+                    )
+                )
+                base += count * stride
+            pages[slot] = views
+        return [view for views in pages.values() for view in views]
     pages = {}
     for name, (slot, offset) in placements.items():
         if offset or slot in pages:
@@ -1357,6 +1390,25 @@ def _allocate_kv_cache(
         page, slots, placements = kimi_swa_cache_layout(kv_cache_config.kv_cache_groups)
         layer_bytes = kv_cache_config.num_blocks * page
         backing = _allocate_int8_cache_tensor(slots * layer_bytes, 2 * 1024 * 1024, device)
+        native_pages = kimi_swa_native_page_sizes(kv_cache_config.kv_cache_groups)
+        if native_pages:
+            specs = _get_layer_kv_cache_specs(kv_cache_config)
+            caches = {}
+            for name, (slot, _) in placements.items():
+                start = slot * layer_bytes
+                parts = []
+                for stride in native_pages:
+                    length = stride * kv_cache_config.num_blocks
+                    parts.append(backing[start : start + length])
+                    start += length
+                spec = specs[name]
+                if isinstance(spec, MambaSpec):
+                    caches[name] = tuple(parts)
+                elif isinstance(spec, AscendSFAIndexerCacheSpec):
+                    caches[name] = tuple(parts[1 : 3 if spec.scale_dim else 2])
+                else:
+                    caches[name] = parts[0]
+            return caches
         return {name: backing[slot * layer_bytes : (slot + 1) * layer_bytes] for name, (slot, _) in placements.items()}
     if KVPPConfig.from_vllm_config(vllm_config).size > 1:
         caches = allocate_kvpp_cache(vllm_config, kv_cache_config, device)
@@ -1804,8 +1856,10 @@ def _reshape_kv_cache_v2(
     layer_kv_cache_spec = _get_layer_kv_cache_specs(kv_cache_config)
     kv_caches: dict[str, Any] = {}
     shared_swa = uses_kimi_swa_cache(kv_cache_config.kv_cache_groups)
+    native_pages = ()
     if shared_swa:
         shared_page, _, shared_placements = kimi_swa_cache_layout(kv_cache_config.kv_cache_groups)
+        native_pages = kimi_swa_native_page_sizes(kv_cache_config.kv_cache_groups)
     layer_tuple_strides: dict[str, int] = {}
     if is_deepseek_v41_cache(layer_kv_cache_spec):
         layer_tuple_strides = {
@@ -1847,19 +1901,39 @@ def _reshape_kv_cache_v2(
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
 
-            if shared_swa and not isinstance(kv_cache_spec, MambaSpec):
-                _, offset = shared_placements[layer_name]
-                kv_caches[layer_name] = _reshape_kimi_swa_component(
-                    kv_cache_raw_tensors[layer_name],
-                    kv_cache_spec,
-                    group.backend,
-                    kv_cache_config.num_blocks,
-                    shared_page,
-                    offset,
-                    layer_name,
-                    kernel_block_size,
-                )
+            if native_pages and isinstance(kv_cache_spec, MambaSpec):
+                parts = kv_cache_raw_tensors[layer_name]
+                placements = kimi_swa_state_layout(kv_cache_spec, native_pages)
+                kv_caches[layer_name] = [
+                    make_page_strided_cache_view(
+                        parts[plane],
+                        (kv_cache_config.num_blocks, *shape),
+                        dtype,
+                        native_pages[plane],
+                        offset_bytes=offset,
+                    )
+                    for shape, dtype, (plane, offset) in zip(kv_cache_spec.shapes, kv_cache_spec.dtypes, placements)
+                ]
                 continue
+
+            if shared_swa and not isinstance(kv_cache_spec, MambaSpec):
+                if native_pages and isinstance(kv_cache_spec, AscendSFAIndexerCacheSpec):
+                    # Native key/scale planes follow the existing generic
+                    # indexer reshape below, including C8/C4 scale handling.
+                    pass
+                else:
+                    _, offset = shared_placements[layer_name]
+                    kv_caches[layer_name] = _reshape_kimi_swa_component(
+                        kv_cache_raw_tensors[layer_name],
+                        kv_cache_spec,
+                        group.backend,
+                        kv_cache_config.num_blocks,
+                        native_pages[0] if native_pages else shared_page,
+                        0 if native_pages else offset,
+                        layer_name,
+                        kernel_block_size,
+                    )
+                    continue
 
             if isinstance(kv_cache_spec, (AscendGQADraftFullAttentionSpec, AscendGQADraftSlidingWindowSpec)):
                 # Legacy/full-history draft plans retain consecutive K/V planes.
