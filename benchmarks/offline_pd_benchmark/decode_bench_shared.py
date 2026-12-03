@@ -64,6 +64,26 @@ class DecodeBenchSharedConnector(DecodeBenchConnector):
     def supports_divergent_local_hybrid_hits(self) -> bool:
         return True
 
+    def bind_kv_cache_manager(self, kv_cache_manager):
+        super().bind_kv_cache_manager(kv_cache_manager)
+        coordinator = kv_cache_manager.coordinator
+        if coordinator.enable_partial_hash_hits and any(
+            isinstance(spec, SlidingWindowSpec)
+            for group in kv_cache_manager.kv_cache_config.kv_cache_groups
+            for spec in iter_layer_specs(group.kv_cache_spec)
+        ):
+            # A synthetic load restores private SWA windows even when their
+            # local hit is shorter than MLA's. Upstream partial-tail trimming
+            # only supports such divergent hits for Mamba. Share complete
+            # scheduler pages instead, without changing production lookups.
+            coordinator.enable_partial_hash_hits = False
+            for manager in coordinator.single_type_managers:
+                manager.cache_hit_alignment_tokens = coordinator._cache_hit_alignment_tokens
+            logger.info(
+                "Decode benchmark SWA prefix sharing: complete scheduler pages of %d tokens",
+                coordinator._cache_hit_alignment_tokens,
+            )
+
     def get_num_new_matched_tokens(
         self,
         request: Request,

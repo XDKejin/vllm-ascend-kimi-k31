@@ -196,6 +196,12 @@ kernel rows while preserving physical padding. A full-attention prefix hit
 shares the MLA and its indexer; private retained KDA states and SWA windows are
 filled independently. State pre-copy runs after the synchronous fill.
 
+With SWA, the synthetic connector shares complete scheduler pages (6144 tokens
+for block 768 and DCP8). It disables partial-page hits for this benchmark because
+upstream partial-tail trimming assumes that every non-Mamba group also covers
+the local hit, while a synthetic load can restore an independently missing SWA
+window. Production connector lookups are unchanged.
+
 The runner preserves the lease's `ASCEND_RT_VISIBLE_DEVICES` and fails if a
 configured draft path is missing. Per-request acceptance metrics and fill
 counts are retained in the results and logs.
