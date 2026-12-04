@@ -1,149 +1,84 @@
-#
-# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-# This file is a part of the vllm-ascend project.
-#
-FROM quay.io/ascend/cann:9.2.1-910b-ubuntu22.04-py3.12
+FROM quay.nju.edu.cn/ascend/vllm-ascend:kimi-k3.1-pro-a5-openeuler
 
-WORKDIR /workspace
+USER root
+SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
 
-# Install clang-15 (for triton-ascend)
-RUN apt-get update -y && \
-    apt-get install -y git vim wget curl protobuf-compiler libprotobuf-dev net-tools gcc g++ cmake numactl libnuma-dev libibverbs-dev libhiredis-dev clang-15 && \
-    update-alternatives --install /usr/bin/clang clang /usr/bin/clang-15 20 && \
-    update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-15 20 && \
-    rm -rf /var/cache/apt/* && \
-    rm -rf /var/lib/apt/lists/*
+# 额外算子包的下载地址。多个配套 wheel 按安装顺序用空格分隔。
+ARG CUSTOM_OPS_RUN_URL
+ARG CUSTOM_OPS_RUN_ARGS=""
+ARG CUSTOM_OPS_WHEEL_URLS
+RUN : "${CUSTOM_OPS_RUN_URL:?请通过 CUSTOM_OPS_RUN_URL 指定额外算子 .run 下载地址}" && \
+    : "${CUSTOM_OPS_WHEEL_URLS:?请通过 CUSTOM_OPS_WHEEL_URLS 指定算子 wheel 下载地址}"
 
-# Install modelscope (for fast download) and ray (for multinode)
-RUN python3 -m pip install 'modelscope<1.38' 'ray>=2.47.1,<=2.48.0' 'protobuf>3.20.0' && \
-    python3 -m pip cache purge
+ARG CANN_DOWNLOAD_BASE=https://ascend.devcloud.huaweicloud.com/artifactory/cann-run-mirror/software/master/20261125000323343
+ARG CANN_VERSION=9.3.0~weekly.20261125.01
+RUN test "$(uname -m)" = aarch64 || { echo 'CANN 安装包需要 linux/arm64' >&2; exit 1; }; \
+    command -v curl; \
+    command -v git; \
+    python -m pip --version; \
+    package_dir="$(mktemp -d)"; \
+    trap 'rm -rf "$package_dir"' EXIT; \
+    toolkit="Ascend-cann-toolkit_${CANN_VERSION}_linux-aarch64.run"; \
+    ops="Ascend-cann-950-ops_${CANN_VERSION}_linux-aarch64.run"; \
+    cd "$package_dir"; \
+    curl -fsSL --retry 3 -o "$toolkit" "$CANN_DOWNLOAD_BASE/$toolkit"; \
+    chmod +x "$toolkit"; \
+    "./$toolkit" --install --full --quiet; \
+    rm -f "$toolkit"; \
+    curl -fsSL --retry 3 -o "$ops" "$CANN_DOWNLOAD_BASE/$ops"; \
+    chmod +x "$ops"; \
+    "./$ops" --install --quiet
 
-# Install vLLM
-ARG VLLM_REPO=https://github.com/vllm-project/vllm.git
-ARG VLLM_TAG=v0.30.0
-ARG VLLM_COMMIT=""
-RUN if [ -n "$VLLM_COMMIT" ]; then \
-      git init /vllm-workspace/vllm && \
-      git -C /vllm-workspace/vllm fetch --depth 1 $VLLM_REPO "$VLLM_COMMIT" && \
-      git -C /vllm-workspace/vllm checkout FETCH_HEAD; \
-    else \
-      git clone --depth 1 -b $VLLM_TAG $VLLM_REPO /vllm-workspace/vllm; \
-    fi
+ARG CANN_ENV_SCRIPT=/usr/local/Ascend/cann/set_env.sh
+ENV CANN_ENV_SCRIPT=${CANN_ENV_SCRIPT}
+RUN source "$CANN_ENV_SCRIPT"; \
+    package_dir="$(mktemp -d)"; \
+    trap 'rm -rf "$package_dir"' EXIT; \
+    installer="$package_dir/custom-ops.run"; \
+    read -r -a installer_args <<< "$CUSTOM_OPS_RUN_ARGS"; \
+    curl -fsSL --retry 3 --proto '=http,https' --proto-redir '=http,https' \
+        -o "$installer" --url "$CUSTOM_OPS_RUN_URL"; \
+    chmod +x "$installer"; \
+    "$installer" "${installer_args[@]}"; \
+    read -r -a wheel_urls <<< "$CUSTOM_OPS_WHEEL_URLS"; \
+    test "${#wheel_urls[@]}" -gt 0; \
+    for wheel_url in "${wheel_urls[@]}"; do \
+        python -m pip install --no-cache-dir "$wheel_url"; \
+    done
 
-# In x86, triton will be installed by vllm. But in Ascend, triton doesn't work correctly. we need to uninstall it.
-ARG PYTORCH_INDEX_URL="https://download.pytorch.org/whl/cpu/"
-RUN VLLM_TARGET_DEVICE="empty" python3 -m pip install -e /vllm-workspace/vllm/[audio] --extra-index-url ${PYTORCH_INDEX_URL} && \
-    python3 -m pip uninstall -y triton && \
-    python3 -m pip cache purge
+RUN git clone --branch releases/v0.30.0 \
+        https://github.com/cann-framework/vllm-ascend.git /opt/vllm-ascend-src && \
+    git -C /opt/vllm-ascend-src submodule update --init --recursive
 
-# Install vllm-ascend
-# Dependency versions used by the vllm-ascend build.
-ARG SOC_VERSION="ascend910b1"
-ENV DEBIAN_FRONTEND=noninteractive
-ENV SOC_VERSION=$SOC_VERSION \
-    TASK_QUEUE_ENABLE=1 \
-    OMP_NUM_THREADS=1
-COPY . /vllm-workspace/vllm-ascend/
-ARG ASCEND_INDEX_URL="https://mirrors.huaweicloud.com/ascend/repos/pypi"
-ARG COMPILE_CUSTOM_KERNELS=1
-RUN export PIP_EXTRA_INDEX_URL="${ASCEND_INDEX_URL}" && \
-    export VLLM_BATCH_INVARIANT=1 && \
-    source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
-    source /usr/local/Ascend/nnal/atb/set_env.sh && \
-    python3 -m pip install -e /vllm-workspace/vllm-ascend/ --extra-index-url ${PYTORCH_INDEX_URL} && \
-    python3 -m pip install concurrent-log-handler && \
-    python3 -m pip cache purge
+# Docker 构建阶段通常没有 NPU，显式指定 950DT 目标。
+ARG SOC_VERSION=ascend950dt_9582
+RUN source "$CANN_ENV_SCRIPT" && \
+    source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi="${ATB_CXX_ABI:-1}" && \
+    cd /opt/vllm-ascend-src && \
+    SOC_VERSION="$SOC_VERSION" python -m pip install --no-build-isolation -e . -v
 
-# Install _rust_tool_parser for the Rust frontend.
-# The default toolchain is read from vllm's rust-toolchain.toml (falling back
-# to stable).
-ENV PATH="/root/.cargo/bin:$PATH"
-RUN cd /vllm-workspace/vllm && \
-    export PROTOC_INCLUDE=/usr/include && \
-    python3 -m pip install setuptools-rust && \
-    ./build_rust.sh
+# 基础镜像入口引用 CANN 9.2.1。按当前 CANN 路径初始化运行环境。
+COPY --chmod=0755 <<'EOF' /usr/local/bin/kimi-ascend-entrypoint
+#!/bin/bash
+set -e
 
-# Append `libascend_hal.so` path (devlib) to LD_LIBRARY_PATH
-RUN echo "export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib" >> ~/.bashrc
+source "$CANN_ENV_SCRIPT"
+ir_env="${ASCEND_HOME_PATH}/share/info/ascendnpu-ir/bin/set_env.sh"
+if [[ -r "$ir_env" ]]; then
+    source "$ir_env"
+fi
+source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi="${ATB_CXX_ABI:-1}"
 
-# ===== Install pinned dependencies =====
-# Update the pinned versions here.
-ARG TARGETPLATFORM
-ARG MEMCACHE_VERSION="1.3.0"
-ARG MEMCACHE_DATE="20261027.3"
-ARG MEMFABRIC_VERSION="1.3.0"
-ARG MEMFABRIC_DATE="20261027.3"
-ARG TORCH_NPU_VERSION="26.2.0"
-ARG TORCH_NPU_DATE="20261015.5"
-ARG FLA_VERSION="26.9.1"
-ARG FLA_RELEASE_TAG="v26.9.1-release"
-ARG MOONCAKE_OBS_PREFIX="https://mindie.obs.cn-north-4.myhuaweicloud.com/buildtools/docker_images_tools/Mooncake/v0.3.14.rc1"
-ARG HYBRID_OBS_BASE="https://obs-memfabric-hybrid.obs.cn-north-4.myhuaweicloud.com"
-ARG TORCH_NPU_OBS_BASE="https://pytorch-package.obs.cn-north-4.myhuaweicloud.com"
-ARG TRITON_ASCEND_URL_BASE="https://ascend-triton-open.obs.cn-north-4.myhuaweicloud.com/triton-ascend"
-ARG TRITON_ASCEND_VERSION="20261028193430"
-ARG TRITON_ASCEND_PACKAGE_VERSION="3.6.0.post2"
-RUN case "${TARGETPLATFORM:-$(uname -m)}" in \
-        "linux/amd64"|"x86_64") \
-            ARCH_SUFFIX="x86_64"; \
-            TRITON_ASCEND_URL="${TRITON_ASCEND_URL_BASE}/${TRITON_ASCEND_VERSION}/triton_ascend-${TRITON_ASCEND_PACKAGE_VERSION}-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"; \
-            MEMFABRIC_URL="${HYBRID_OBS_BASE}/mf/release/${MEMFABRIC_VERSION}/${MEMFABRIC_DATE}/memfabric_hybrid-${MEMFABRIC_VERSION}-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"; \
-            MEMCACHE_URL="${HYBRID_OBS_BASE}/memcache/release/${MEMCACHE_VERSION}/${MEMCACHE_DATE}/memcache_hybrid-${MEMCACHE_VERSION}-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"; \
-            MOONCAKE_WHL="mooncake_transfer_engine-0.3.13-cp312-cp312-manylinux_2_35_x86_64.whl"; \
-            FLA_WHL="flash_linear_attention_npu_a2-${FLA_VERSION}-py3-none-manylinux_2_34_x86_64.whl"; \
-            FLA_SHA256="f9e5b2cac5278eee9b781e758a896f6f2dbae42b43b9f36a3073e4493167918a" ;; \
-        "linux/arm64"|"aarch64") \
-            ARCH_SUFFIX="aarch64"; \
-            TRITON_ASCEND_URL="${TRITON_ASCEND_URL_BASE}/${TRITON_ASCEND_VERSION}/triton_ascend-${TRITON_ASCEND_PACKAGE_VERSION}-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl"; \
-            MEMFABRIC_URL="${HYBRID_OBS_BASE}/mf/release/${MEMFABRIC_VERSION}/${MEMFABRIC_DATE}/memfabric_hybrid-${MEMFABRIC_VERSION}-cp312-cp312-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl"; \
-            MEMCACHE_URL="${HYBRID_OBS_BASE}/memcache/release/${MEMCACHE_VERSION}/${MEMCACHE_DATE}/memcache_hybrid-${MEMCACHE_VERSION}-cp312-cp312-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl"; \
-            MOONCAKE_WHL="mooncake_transfer_engine-0.3.13-cp312-cp312-manylinux_2_35_aarch64.whl"; \
-            FLA_WHL="flash_linear_attention_npu_a2-${FLA_VERSION}-py3-none-manylinux_2_34_aarch64.whl"; \
-            FLA_SHA256="2577eca3f1015ca83897bf638046f41cb54691a0c15c433d9e43946fa32d985b" ;; \
-        *) echo "Unsupported platform: ${TARGETPLATFORM:-$(uname -m)}" && exit 1 ;; \
-    esac && \
-    source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
-# Install triton-ascend
-    # echo "Install triton-ascend..." && \
-    # python3 -m pip install "$TRITON_ASCEND_URL" && \
-# Install mooncake-transfer-engine, memfabric_hybrid and memcache_hybrid
-    wget -q --no-check-certificate "${MOONCAKE_OBS_PREFIX}/${MOONCAKE_WHL}" -P /tmp && \
-    python3 -m pip install /tmp/${MOONCAKE_WHL} --force-reinstall --no-deps && \
-# Install memfabric_hybrid kernels (A3/A5)
-    case "${SOC_VERSION:-}" in \
-        ascend950dt_9582) TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version A5 --install-for-all ;; \
-        ascend910_9391) TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version A3 --install-for-all ;; \
-        ascend910b1) TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version A2 --install-for-all ;; \
-    esac && \
-# Install flash-linear-attention-npu
-    URL="https://mirrors.huaweicloud.com/ascend/repos/pypi/flash-linear-attention-npu-a2/${FLA_WHL}" && \
-    if [[ -n "${GIT_PROXY}" ]]; then \
-      wget --quiet --proxy="${GIT_PROXY}" "${URL}" -O "/tmp/${FLA_WHL}"; \
-    else \
-      wget --quiet "${URL}" -O "/tmp/${FLA_WHL}"; \
-    fi && \
-    # echo "${FLA_SHA256}  /tmp/${FLA_WHL}" | sha256sum --check && \
-    python3 -m pip install --force-reinstall --no-deps "/tmp/${FLA_WHL}"
-# Install torch-npu
-    # mkdir -p /tmp/torch_npu && \
-    # wget -q --retry-connrefused --tries=5 --timeout=30 --waitretry=10 \
-    #     -O /tmp/torch_npu/torch_npu.tar.gz \
-    #     "${TORCH_NPU_OBS_BASE}/pta/Daily/v2.10.0-${TORCH_NPU_VERSION}/${TORCH_NPU_DATE}/pytorch_v2.10.0-${TORCH_NPU_VERSION}_py312.tar.gz" && \
-    # tar -xzf /tmp/torch_npu/torch_npu.tar.gz -C /tmp/torch_npu && \
-    # python3 -m pip install /tmp/torch_npu/torch_npu-2.10.0*_"${ARCH_SUFFIX}".whl --extra-index-url https://download.pytorch.org/whl/cpu/ && \
-    # rm -rf /tmp/torch_npu /tmp/${MOONCAKE_WHL} /tmp/${FLA_WHL} && \
-    # python3 -m pip cache purge
+if [[ -x /usr/sbin/rsyslogd ]]; then
+    nohup /usr/sbin/rsyslogd >/dev/null 2>&1 &
+    for attempt in {1..50}; do
+        [[ -S /dev/log ]] && break
+        sleep 0.1
+    done
+fi
 
+exec "$@"
+EOF
+
+ENTRYPOINT ["/usr/local/bin/kimi-ascend-entrypoint"]
 CMD ["/bin/bash"]
