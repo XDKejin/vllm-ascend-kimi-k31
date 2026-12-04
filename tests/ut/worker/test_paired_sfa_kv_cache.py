@@ -280,6 +280,48 @@ def test_gqa_dspark_uses_private_contiguous_kv_planes(vllm_config, monkeypatch, 
     assert all(torch.count_nonzero(raw_caches[name]) == 0 for name in target_specs)
 
 
+@pytest.mark.parametrize("model_type", ["kimi_k3", "kimi_k31"])
+@pytest.mark.parametrize(
+    "pp_size,last_rank,has_draft",
+    [(1, True, True), (1, True, False), (2, False, False), (2, True, True), (2, True, False)],
+)
+def test_gqa_dspark_publishes_only_local_pp_specs(monkeypatch, vllm_config, model_type, pp_size, last_rank, has_draft):
+    vllm_config.use_v2_model_runner = True
+    vllm_config.model_config.hf_config.model_type = model_type
+    vllm_config.model_config.dtype = torch.bfloat16
+    vllm_config.parallel_config.pipeline_parallel_size = pp_size
+    vllm_config.parallel_config.prefill_context_parallel_size = 1
+    vllm_config.attention_config = SimpleNamespace(indexer_kv_dtype="auto")
+    vllm_config.cache_config.cache_dtype = "auto"
+    vllm_config.cache_config.block_size = BLOCK_SIZE
+    vllm_config.speculative_config = SimpleNamespace(
+        method="dspark", draft_model_config=SimpleNamespace(architectures=["Qwen3DSparkModel"])
+    )
+    target = FullAttentionSpec(block_size=BLOCK_SIZE, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
+    layers = {"target": SimpleNamespace(get_kv_cache_spec=lambda _: target)}
+    if has_draft:
+        draft = SlidingWindowSpec(
+            block_size=BLOCK_SIZE, num_kv_heads=2, head_size=64, dtype=torch.bfloat16, sliding_window=2048
+        )
+        layers["draft"] = SimpleNamespace(is_kimi_gqa_draft=True, get_kv_cache_spec=lambda _: draft)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: layers)
+    pp_group = Mock(return_value=SimpleNamespace(is_last_rank=last_rank))
+    if pp_size == 1:
+        pp_group.side_effect = AssertionError("PP=1 must not access a distributed PP group")
+    monkeypatch.setattr(attn_utils, "get_pp_group", pp_group)
+
+    if not has_draft and last_rank:
+        with pytest.raises(ValueError, match="must publish a cache spec for every draft attention layer"):
+            attn_utils.get_kv_cache_spec(vllm_config)
+    else:
+        specs = attn_utils.get_kv_cache_spec(vllm_config)
+        assert specs["target"] == target
+        if has_draft:
+            assert isinstance(specs["draft"], AscendGQADraftSlidingWindowSpec)
+        else:
+            assert specs == {"target": target}
+
+
 def test_kimi_k31_gqa_draft_spec_rejects_context_parallelism(vllm_config):
     vllm_config.parallel_config.prefill_context_parallel_size = 2
     vllm_config.parallel_config.decode_context_parallel_size = 8

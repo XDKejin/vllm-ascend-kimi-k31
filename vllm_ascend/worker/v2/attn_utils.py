@@ -34,7 +34,7 @@ from vllm.config import (
     get_current_vllm_config_or_none,
     get_layers_from_vllm_config,
 )
-from vllm.distributed import get_dcp_group, get_tensor_model_parallel_rank
+from vllm.distributed import get_dcp_group, get_pp_group, get_tensor_model_parallel_rank
 from vllm.logger import logger
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -389,7 +389,8 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
 
     if uses_kimi_gqa_draft(vllm_config):
         draft_names = [name for name, layer in attn_layers.items() if getattr(layer, "is_kimi_gqa_draft", False)]
-        kv_cache_spec = mark_kimi_gqa_draft_specs(vllm_config, kv_cache_spec, draft_names)
+        if draft_names or vllm_config.parallel_config.pipeline_parallel_size == 1 or get_pp_group().is_last_rank:
+            kv_cache_spec = mark_kimi_gqa_draft_specs(vllm_config, kv_cache_spec, draft_names)
 
     if mamba_specs:
         if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values()):
