@@ -400,6 +400,20 @@ def paired_sfa_cache_config(
                 block_stride=page_bytes,
             )
         )
+    if draft_layers:
+        overlay_layers = sum(
+            not split and draft_offset < len(indexer_names) * indexer_page_size
+            for _, _, draft_offset in draft_layers
+        )
+        logger.info_once(
+            "K3.1 DSpark indexer overlay: enabled=%s, overlay_layers=%d, "
+            "private_layers=%d, available_indexer_slots=%d, separate_pool=%s",
+            bool(overlay_layers),
+            overlay_layers,
+            len(draft_layers) - overlay_layers,
+            len(indexer_names),
+            split,
+        )
     pool_kwargs = (
         {
             "block_pool_ids": pool_ids,
