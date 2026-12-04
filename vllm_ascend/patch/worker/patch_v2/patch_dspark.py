@@ -62,16 +62,21 @@ _original_should_share = eagle_utils._should_share
 
 def _npu_safe_should_share(draft_model, flag, draft, target):
     """Keep exact equality checks off NPU when comparing owned vocab weights."""
+    draft_weight = getattr(draft, "weight", None)
+    target_weight = getattr(target, "weight", None)
+    if getattr(draft_model, flag, False) and draft is not None and target is not None:
+        if not isinstance(draft_weight, torch.Tensor) or not isinstance(target_weight, torch.Tensor):
+            return False
     if (
         getattr(draft_model, flag, False)
-        and draft is not None
-        and target is not None
-        and draft.weight.device.type in ("npu", "privateuseone")
+        and isinstance(draft_weight, torch.Tensor)
+        and isinstance(target_weight, torch.Tensor)
+        and draft_weight.device.type in ("npu", "privateuseone")
     ):
         # torch.equal can allocate a vocabulary-sized temporary on NPU. Draft
         # loading runs once, so compare on CPU just as upstream does for CUDA
         # under memory pressure, preserving both owned and shared weights.
-        return torch.equal(draft.weight.cpu(), target.weight.cpu())
+        return torch.equal(draft_weight.cpu(), target_weight.cpu())
     return _original_should_share(draft_model, flag, draft, target)
 
 

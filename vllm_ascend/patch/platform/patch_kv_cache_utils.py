@@ -24,8 +24,6 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend.core.kv_cache_interface import (
-    AscendGQADraftFullAttentionSpec,
-    AscendGQADraftSlidingWindowSpec,
     get_kv_cache_dcp_size,
     is_kimi_gqa_draft_spec,
     is_prefix_cacheable,
@@ -48,7 +46,6 @@ from vllm_ascend.models.glm5next.kv_cache import is_glm5_next_cache_spec
 from vllm_ascend.models.kimi_k3.cache_config import (
     append_kimi_gqa_draft_groups,
     kimi_gqa_cache_config,
-    kimi_gqa_max_memory,
     kimi_gqa_pool_bytes,
 )
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
@@ -83,10 +80,7 @@ def _validate_kv_cache_layout(layout, kv_cache_groups) -> None:
             else (group.kv_cache_spec,)
         )
     )
-    has_gqa_draft = any(
-        isinstance(group.kv_cache_spec, (AscendGQADraftFullAttentionSpec, AscendGQADraftSlidingWindowSpec))
-        for group in kv_cache_groups
-    )
+    has_gqa_draft = any(is_kimi_gqa_draft_spec(group.kv_cache_spec) for group in kv_cache_groups)
     if (has_c8 or has_gqa_draft) and layout.is_layer_compact and layout.is_block_compact:
         return
     _orig_validate_kv_cache_layout(layout, kv_cache_groups)
@@ -638,8 +632,6 @@ def _ascend_max_memory_usage_bytes_from_groups(
     """Account for the actual backing allocations in hybrid models."""
     if getattr(vllm_config.model_config.hf_config, "model_type", None) == "kimi_k31":
         return paired_sfa_max_memory(vllm_config, kv_cache_groups)
-    if any(is_kimi_gqa_draft_spec(group.kv_cache_spec) for group in kv_cache_groups):
-        return kimi_gqa_max_memory(vllm_config, kv_cache_groups)
     if tq_cache.uses_turboquant_groups(kv_cache_groups):
         return tq_cache.max_memory_usage(vllm_config, kv_cache_groups)
     if _get_glm5_next_cache_layout(kv_cache_groups) is not None:

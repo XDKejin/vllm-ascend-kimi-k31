@@ -35,14 +35,14 @@ def get_lightning_indexer_v2_metadata_size(device: torch.device) -> int:
         # The synchronous workspace check reports its required output length
         # before any kernel is queued. Only retry this specific ABI mismatch.
         message = str(exc).partition("TraceBack (most recent call last):")[0]
-        match = re.search(r"The element num of metadata must be (\d+), but got 1024\b", message)
+        if not message.startswith("call aclnnLightningIndexerV2MetadataGetWorkspaceSize failed"):
+            raise
+        patterns = (
+            r"The element num of metadata must be (\d+), but got 1024\b",
+            r"Parameter metadata of LightningIndexerV2Metadata has incorrect shape size 1024\. It should be (\d+)\.",
+        )
+        match = next((match for pattern in patterns if (match := re.search(pattern, message))), None)
         if match is None:
-            match = re.search(
-                r"Parameter metadata of LightningIndexerV2Metadata has incorrect shape size 1024\. "
-                r"It should be (\d+)\.",
-                message,
-            )
-        if not message.startswith("call aclnnLightningIndexerV2MetadataGetWorkspaceSize failed") or match is None:
             raise
         required = int(match[1])
         if required <= 1024 or required % 1024:

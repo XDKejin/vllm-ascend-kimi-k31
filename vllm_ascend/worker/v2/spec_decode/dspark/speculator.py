@@ -37,7 +37,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import get_eagle3_aux_lay
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, all_mla_use_flashmla
-from vllm_ascend.core.kv_cache_interface import uses_kimi_gqa_draft
+from vllm_ascend.core.kv_cache_interface import uses_kimi_gqa_draft, with_kimi_gqa_draft_dcp_config
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
     DSparkContextChunk,
     initialize_draft_context_chunk,
@@ -69,13 +69,13 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         vllm_config, self.replicated_pcp = prepare_replicated_pcp_config(vllm_config)
+        self._window_gqa_attn_vllm_config: VllmConfig | None = None
         super().__init__(vllm_config, device)
         self._lmhead_tp_validate_draft_sampling()
         self.input_batch: InputBatch | None = None
         self._serving_draft_batch = False
         self.attn_architecture: str | None = None
         self._draft_mla_uses_device_lengths = False
-        self._window_gqa_attn_vllm_config: VllmConfig | None = None
         self._init_dcp()
 
     @property
@@ -84,15 +84,7 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         if not uses_kimi_gqa_draft(self.vllm_config):
             return super().attn_vllm_config
         if getattr(self, "_window_gqa_attn_vllm_config", None) is None:
-            config = copy(self.vllm_config)
-            config.cache_config = copy(config.cache_config)
-            config.attention_config = copy(config.attention_config)
-            config.attention_config.use_non_causal = self.requires_non_causal
-            config.parallel_config = copy(config.parallel_config)
-            config.parallel_config.decode_context_parallel_size = 1
-            config.parallel_config.dcp_kv_cache_interleave_size = 1
-            config.parallel_config.cp_kv_cache_interleave_size = 1
-            self._window_gqa_attn_vllm_config = config
+            self._window_gqa_attn_vllm_config = with_kimi_gqa_draft_dcp_config(super().attn_vllm_config)
         return self._window_gqa_attn_vllm_config
 
     def _init_dcp(self) -> None:

@@ -83,30 +83,24 @@ def uses_kimi_k31_bf16_cache(vllm_config: VllmConfig) -> bool:
 
 def uses_kimi_k31_gqa_draft(vllm_config: VllmConfig) -> bool:
     """Select the K3.1 draft that keeps its TP-sharded heads on every token."""
-    speculative_config = getattr(vllm_config, "speculative_config", None)
-    draft = getattr(speculative_config, "draft_model_config", None)
-    return (
-        is_kimi_k31_model_config(getattr(vllm_config, "model_config", None))
-        and getattr(speculative_config, "method", None) == "dspark"
-        and "Qwen3DSparkModel" in (getattr(draft, "architectures", None) or ())
-    )
+    return is_kimi_k31_model_config(getattr(vllm_config, "model_config", None)) and uses_kimi_gqa_draft(vllm_config)
 
 
 def uses_kimi_gqa_draft(vllm_config: VllmConfig) -> bool:
     """K3 and K3.1 share the TP-sharded, sequence-replicated GQA drafter."""
-    if uses_kimi_k31_gqa_draft(vllm_config):
-        return True
-    if not getattr(vllm_config, "use_v2_model_runner", False):
-        return False
     model = getattr(vllm_config, "model_config", None)
     hf_config = getattr(model, "hf_config", None)
     speculative = getattr(vllm_config, "speculative_config", None)
     draft = getattr(speculative, "draft_model_config", None)
     draft_hf = getattr(draft, "hf_config", None)
     architectures = getattr(draft, "architectures", None) or getattr(draft_hf, "architectures", ()) or ()
+    if getattr(speculative, "method", None) != "dspark":
+        return False
+    if is_kimi_k31_model_config(model):
+        return "Qwen3DSparkModel" in architectures
     return (
-        getattr(hf_config, "model_type", None) in ("kimi_k3", "kimi_linear")
-        and getattr(speculative, "method", None) == "dspark"
+        getattr(vllm_config, "use_v2_model_runner", False)
+        and getattr(hf_config, "model_type", None) in ("kimi_k3", "kimi_linear")
         and any(name in architectures for name in ("Qwen3DSparkModel", "DSparkDraftModel"))
         and not (getattr(draft, "use_mla", False) or getattr(draft_hf, "use_mla", False))
     )
@@ -136,10 +130,6 @@ def with_kimi_gqa_draft_dcp_config(vllm_config: VllmConfig) -> VllmConfig:
     draft_config.parallel_config.dcp_kv_cache_interleave_size = 1
     draft_config.cache_config = copy(vllm_config.cache_config)
     return draft_config
-
-
-# Retain the existing import for integrations using the K3.1-specific name.
-with_kimi_k31_gqa_draft_dcp_config = with_kimi_gqa_draft_dcp_config
 
 
 def get_kv_cache_compression_ratio(kv_cache_spec: KVCacheSpec) -> int:

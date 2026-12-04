@@ -41,6 +41,7 @@ def test_configuration_rejects_invalid_mode(value):
         AscendConfig(mla_cache_mode=value, sparse_kv_offload_config=Ns(enabled=False))
 
 
+@pytest.mark.parametrize("dcp_size", [4, 8])
 @pytest.mark.parametrize(
     "owner,field,value,error",
     [
@@ -60,7 +61,10 @@ def test_configuration_rejects_invalid_mode(value):
         ("cache", "block_size", 128, "block_size=1664"),
     ],
 )
-def test_configuration_checks_model_runner_pd_and_parallel_boundaries(configuration, owner, field, value, error):
+def test_configuration_checks_model_runner_pd_and_parallel_boundaries(
+    configuration, owner, field, value, error, dcp_size
+):
+    configuration.parallel_config.decode_context_parallel_size = dcp_size
     if owner:
         target = {
             "root": configuration,
@@ -78,16 +82,3 @@ def test_configuration_checks_model_runner_pd_and_parallel_boundaries(configurat
         before = vars(configuration.model_config.hf_text_config).copy()
         options._validate_mla_cache_mode(configuration)
         assert vars(configuration.model_config.hf_text_config) == before
-
-
-@pytest.mark.parametrize("dcp_size", [4, 8])
-@pytest.mark.parametrize(
-    "owner,field", [("parallel_config", "cp_kv_cache_interleave_size"), ("cache_config", "block_size")]
-)
-def test_c8_dcp4_and_dcp8_preserve_native_page_contract(configuration, dcp_size, owner, field):
-    configuration.parallel_config.decode_context_parallel_size = dcp_size
-    options = AscendConfig(mla_cache_mode="C8", sparse_kv_offload_config=Ns(enabled=False))
-    options._validate_mla_cache_mode(configuration)
-    setattr(getattr(configuration, owner), field, 128)
-    with pytest.raises(ValueError, match="1664"):
-        options._validate_mla_cache_mode(configuration)

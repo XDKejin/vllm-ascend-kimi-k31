@@ -40,22 +40,16 @@ block tables expand manager IDs to native attention pages. Verification widths
 of three or seven retain their configured width. No fused MLA/indexer pages or
 ReplaySSM reuse of indexer storage are introduced.
 
-## Validation
+## Configuration
 
 Enable `enable_mega_kda_replayssm` on both PD roles. Recalculate block alignment
 when TP, dtype or verification width changes. For the standard K3.1 BF16 TP8
 geometry, a block size of 896 covers the complete recurrent page for both
 speculative widths. TP4 with seven speculative tokens requires 1792.
 
-Run the cache planner and worker tests in an installed vLLM/CANN environment:
-
-```bash
-pytest -q tests/ut/core/test_kv_cache_interface.py tests/ut/core/test_paired_sfa_cache.py \
-  tests/ut/worker/test_paired_sfa_kv_cache.py tests/ut/worker/test_kimi_megamoe_v2.py
-```
-
-NPU acceptance covers K3 C8 MLA DSpark, K3 C8 SWA DSpark and K3.1 BF16 SWA
-DSpark. Compare the same model, block size, DCP, speculative width, graph mode
-and workload before and after integration. Record real prefill/decode outputs
-separately from synthetic-cache decode performance. Check overlay eligibility,
-cache offsets, contiguous planes, block counts and window recycling.
+The cache planner logs the effective K3.1 overlay layout during initialization:
+`K3.1 DSpark indexer overlay: enabled=..., overlay_layers=..., private_layers=...,
+available_indexer_slots=..., separate_pool=...`.
+`overlay_layers` counts draft layers whose K/V planes reuse two indexer slots;
+`private_layers` counts layers with dedicated storage. A separate draft pool
+uses private storage even if the page geometry otherwise matches.

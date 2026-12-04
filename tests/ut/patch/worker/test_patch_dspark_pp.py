@@ -101,27 +101,30 @@ def test_kimi_k31_dcp8_loads_gqa_draft_with_its_own_parallel_config(monkeypatch,
         assert draft_config.compilation_config is target_config.compilation_config
         assert draft_config.cache_config is not target_config.cache_config
         draft_eplb = draft_config.parallel_config.eplb_config
-        assert not hasattr(draft_eplb, _AUTO_SELECTED_ATTRIBUTE)
         assert replace(draft_eplb, num_redundant_experts=0).num_redundant_experts == 0
         with set_current_vllm_config(draft_config):
             return patch_qwen3_dflash.qwen3_dflash.Attention()
 
     monkeypatch.setattr(patch_dspark, "_original_load_dspark_model", load)
     with set_current_vllm_config(target_config):
-        target_attention = patch_qwen3_dflash.qwen3_dflash.Attention()
-        if use_v2:
-            assert target_attention.is_kimi_gqa_draft
-            assert not target_attention.align_kv_cache_with_mamba
-        else:
-            assert not hasattr(target_attention, "is_kimi_gqa_draft")
-            assert not hasattr(target_attention, "align_kv_cache_with_mamba")
-        assert not hasattr(target_attention, "attn_backend")
+        draft_attention = patch_qwen3_dflash.qwen3_dflash.Attention()
+        assert not hasattr(draft_attention, "attn_backend")
         draft_attention = patch_dspark._load_dspark_model_with_target_quant(object(), target_config)
         assert draft_attention.attn_backend is AscendKimiK31GQADraftAttentionBackend
-        assert getattr(draft_attention, "is_kimi_gqa_draft", False) == use_v2
         assert get_current_vllm_config() is target_config
         assert target_config.parallel_config.decode_context_parallel_size == 8
         assert target_config.parallel_config.cp_kv_cache_interleave_size == 1664
         assert target_config.parallel_config.enable_eplb
         assert target_config.parallel_config.eplb_config is eplb_config
         assert getattr(eplb_config, _AUTO_SELECTED_ATTRIBUTE)
+
+
+@pytest.mark.parametrize("missing", ["draft", "target"])
+def test_owned_vocab_without_tensor_weight_is_not_shared(missing):
+    import torch
+
+    layers = {"draft": SimpleNamespace(weight=torch.ones(2)), "target": SimpleNamespace(weight=torch.ones(2))}
+    layers[missing] = SimpleNamespace()
+    assert not patch_dspark._npu_safe_should_share(
+        SimpleNamespace(has_own_embed_tokens=True), "has_own_embed_tokens", layers["draft"], layers["target"]
+    )

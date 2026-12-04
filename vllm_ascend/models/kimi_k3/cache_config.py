@@ -16,14 +16,22 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
-from vllm_ascend.core.kv_cache_interface import is_kimi_gqa_draft_spec
+from vllm_ascend.core.kv_cache_interface import AscendGQADraftSlidingWindowSpec, is_kimi_gqa_draft_spec
 from vllm_ascend.utils import vllm_version_is
 
 # vLLM main moved this helper to kv_cache_planning after v0.32.0.
 if vllm_version_is("0.30.0") or vllm_version_is("0.32.0"):
-    from vllm.v1.core.kv_cache_utils import create_kv_cache_group_specs
+    from vllm.v1.core.kv_cache_utils import (
+        _get_kv_cache_bytes_per_block,
+        create_kv_cache_group_specs,
+        may_override_num_blocks,
+    )
 else:
-    from vllm.v1.core.kv_cache_planning import create_kv_cache_group_specs
+    from vllm.v1.core.kv_cache_planning import (
+        _get_kv_cache_bytes_per_block,
+        create_kv_cache_group_specs,
+        may_override_num_blocks,
+    )
 
 
 _KIMI_K3_TARGET_LAYER_PREFIX = "language_model.model.layers."
@@ -152,50 +160,67 @@ def append_kimi_gqa_draft_groups(groups, draft):
     return groups
 
 
+def get_kimi_gqa_draft_layout(groups, num_indexer_slots, indexer_page):
+    """Offsets in the indexer/draft region, in bytes per manager block ID."""
+    region_size = num_indexer_slots * indexer_page
+    layers = []
+    for group in groups:
+        group_spec = group.kv_cache_spec
+        # All layers within this group hold the same IDs and need distinct
+        # planes. Other groups acquire disjoint IDs from the same BlockPool.
+        next_slot = 0
+        for name in group.layer_names:
+            spec = group_spec.kv_cache_specs[name] if isinstance(group_spec, UniformTypeKVCacheSpecs) else group_spec
+            if not getattr(spec, "is_draft", False):
+                continue
+            if (
+                isinstance(group_spec, AscendGQADraftSlidingWindowSpec)
+                and group_spec.can_overlay_indexer
+                and next_slot + 2 <= num_indexer_slots
+            ):
+                offset = next_slot * indexer_page
+                next_slot += 2
+            else:
+                offset = region_size
+                region_size += spec.page_size_bytes
+            layers.append((name, spec.page_size_bytes, offset))
+    return layers, region_size
+
+
+def get_kimi_gqa_draft_tensors(draft_layers, num_blocks, backing_size, offset):
+    """Materialize native draft planes for either Kimi target planner."""
+    return [
+        KVCacheTensor(
+            size=backing_size,
+            layers=[name],
+            offset=offset + draft_offset * num_blocks,
+            layer_stride=page_bytes * num_blocks,
+            block_stride=page_bytes,
+        )
+        for name, page_bytes, draft_offset in draft_layers
+    ]
+
+
 def kimi_gqa_pool_bytes(groups):
     """Target groups alias native slots; draft planes occupy a private region."""
-    target = [group for group in groups if not is_kimi_gqa_draft_spec(group.kv_cache_spec)]
-    draft = [group for group in groups if is_kimi_gqa_draft_spec(group.kv_cache_spec)]
-    target_bytes = max(
-        (sum(_layer_spec(group, name).page_size_bytes for name in group.layer_names) for group in target),
-        default=0,
-    )
-    draft_bytes = sum(len(group.layer_names) * group.kv_cache_spec.page_size_bytes for group in draft)
-    return target_bytes + draft_bytes
-
-
-def _layer_spec(group, name):
-    spec = group.kv_cache_spec
-    return spec.kv_cache_specs[name] if isinstance(spec, UniformTypeKVCacheSpecs) else spec
-
-
-def kimi_gqa_max_memory(config, groups):
-    blocks = 0
-    for group in groups:
-        specs = [_layer_spec(group, name) for name in group.layer_names]
-        blocks += max(
-            (cdiv(spec.max_memory_usage_bytes(config), spec.page_size_bytes) for spec in specs),
-            default=0,
-        )
-    return blocks * kimi_gqa_pool_bytes(groups)
+    target = [group for group in groups if group.layer_names and not is_kimi_gqa_draft_spec(group.kv_cache_spec)]
+    _, draft_bytes = get_kimi_gqa_draft_layout(groups, 0, 0)
+    return (_get_kv_cache_bytes_per_block(target) if target else 0) + draft_bytes
 
 
 def kimi_gqa_cache_config(config, groups, available_memory, target_config_factory):
-    """Use K3.1's native draft-plane layout without its SFA/indexer overlay.
+    """Append native draft planes to K3's existing target allocation.
 
     A private draft region is necessary: its all-K/all-V planes cannot alias
     the target's block-first pages at arbitrary manager block IDs.
     """
     target = [group for group in groups if group.layer_names and not is_kimi_gqa_draft_spec(group.kv_cache_spec)]
-    draft = [group for group in groups if is_kimi_gqa_draft_spec(group.kv_cache_spec)]
-    bytes_per_block = kimi_gqa_pool_bytes(groups)
-    if not draft or bytes_per_block <= 0:
+    draft_layers, draft_bytes = get_kimi_gqa_draft_layout(groups, 0, 0)
+    target_bytes = _get_kv_cache_bytes_per_block(target) if target else 0
+    bytes_per_block = target_bytes + draft_bytes
+    if not draft_layers or bytes_per_block <= 0:
         raise ValueError("Kimi GQA cache layout requires materializable layers and draft groups")
-    num_blocks = config.cache_config.num_gpu_blocks_override
-    if num_blocks is None:
-        num_blocks = available_memory // bytes_per_block
-    draft_bytes = sum(len(group.layer_names) * group.kv_cache_spec.page_size_bytes for group in draft)
-    target_bytes = bytes_per_block - draft_bytes
+    num_blocks = may_override_num_blocks(config, available_memory // bytes_per_block)
     if target_bytes:
         target_config = target_config_factory(config, target, num_blocks * target_bytes)
     else:
@@ -210,19 +235,5 @@ def kimi_gqa_cache_config(config, groups, available_memory, target_config_factor
         raise ValueError("Kimi target and draft must agree on the number of shared pool IDs")
     size = bytes_per_block * num_blocks
     tensors = [replace(tensor, size=size) for tensor in target_config.kv_cache_tensors]
-    offset = target_bytes * num_blocks
-    for group in draft:
-        for name in group.layer_names:
-            page_bytes = group.kv_cache_spec.page_size_bytes
-            layer_size = page_bytes * num_blocks
-            tensors.append(
-                KVCacheTensor(
-                    size=size,
-                    layers=[name],
-                    offset=offset,
-                    layer_stride=layer_size,
-                    block_stride=page_bytes,
-                )
-            )
-            offset += layer_size
+    tensors.extend(get_kimi_gqa_draft_tensors(draft_layers, num_blocks, size, target_bytes * num_blocks))
     return replace(target_config, kv_cache_groups=groups, kv_cache_tensors=tensors)

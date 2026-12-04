@@ -7,7 +7,6 @@ import torch
 from vllm.config import CompilationConfig, DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.platforms import PlatformEnum
-from vllm.platforms.interface import Platform
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.selector import AttentionSelectorConfig  # type: ignore
 from vllm.v1.cudagraph_dispatcher import CudagraphDispatcher
@@ -47,14 +46,26 @@ from vllm_ascend.utils import (
         ("kimi_k31", 2048, True, False, False),
     ],
 )
-def test_k3_swa_preserves_native_block_alignment(model_type, window, use_v2, draft_mla, preserve):
+def test_k3_swa_preserves_native_block_alignment(monkeypatch, model_type, window, use_v2, draft_mla, preserve):
     config = SimpleNamespace(
         model_config=SimpleNamespace(
-            use_mla=True, hf_config=SimpleNamespace(model_type=model_type), hf_text_config=SimpleNamespace()
+            use_mla=True,
+            dtype=torch.bfloat16,
+            architecture="KimiK3ForCausalLM",
+            hf_config=SimpleNamespace(model_type=model_type),
+            hf_text_config=SimpleNamespace(),
+            get_num_kv_heads=lambda _: 1,
+            get_head_size=lambda: 576,
         ),
         cache_config=SimpleNamespace(
-            block_size=1664, mamba_block_size=None, mamba_cache_mode="align", cache_dtype="auto"
+            block_size=1664,
+            mamba_block_size=None,
+            mamba_cache_mode="align",
+            cache_dtype="auto",
+            mamba_page_size_padded=None,
+            user_specified_mamba_block_size=False,
         ),
+        parallel_config=SimpleNamespace(),
         use_v2_model_runner=use_v2,
         speculative_config=SimpleNamespace(
             method="dspark",
@@ -63,11 +74,21 @@ def test_k3_swa_preserves_native_block_alignment(model_type, window, use_v2, dra
             ),
         ),
     )
-    with patch.object(Platform, "_align_hybrid_block_size") as align:
-        NPUPlatform._align_hybrid_block_size(config, MagicMock())
-    assert align.call_count == (0 if preserve else 1)
-    assert config.cache_config.block_size == 1664
-    assert config.cache_config.mamba_block_size == (1664 if preserve else None)
+    model = SimpleNamespace(
+        get_mamba_state_shape_from_config=lambda _: ((1_000_000,),),
+        get_mamba_state_dtype_from_config=lambda _: (torch.bfloat16,),
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.models.ModelRegistry.resolve_model_cls", lambda *args, **kwargs: (model, None)
+    )
+    backend = SimpleNamespace(get_supported_kernel_block_sizes=lambda: [128])
+    NPUPlatform._align_hybrid_block_size(config, backend)
+    # The actual generic planner must grow the page to hold this 2 MB state.
+    # Only K3 V2 SWA defers byte padding to the worker and preserves 1664 tokens.
+    expected = 1664 if preserve else 3328
+    assert config.cache_config.block_size == expected
+    assert config.cache_config.mamba_block_size == expected
+    assert config.cache_config.mamba_page_size_padded == (None if preserve else 3328 * 576 * 2)
 
 
 @pytest.mark.parametrize("block_size,interleave", [(768, 128), (768, 384), (768, 768), (1536, 768), (1536, 1536)])
@@ -349,24 +370,19 @@ def _make_kimi_k31_bf16_dcp_config():
     )
 
 
-@pytest.mark.parametrize("world", [4, 8])
-def test_kimi_k31_bf16_dcp_accepts_gqa_draft_with_tp_heads(world):
-    config = _make_kimi_k31_bf16_dcp_config()
-    config.parallel_config.tensor_parallel_size = world
-    config.parallel_config.decode_context_parallel_size = world
-    config.speculative_config.draft_tensor_parallel_size = world
-    assert _validate_kimi_k31_bf16_dcp(config)
-    _validate_draft_decode_context_parallel_config(config)
-    assert config.parallel_config.decode_context_parallel_size == world
-
-
-@pytest.mark.parametrize("tp,dcp", [(4, 2), (8, 4), (4, 8), (16, 16)])
-def test_kimi_k31_bf16_dcp_rejects_unsupported_topology(tp, dcp):
+@pytest.mark.parametrize("tp,dcp", [(4, 4), (8, 8), (4, 2), (8, 4), (4, 8), (16, 16)])
+def test_kimi_k31_bf16_dcp_gqa_topology(tp, dcp):
     config = _make_kimi_k31_bf16_dcp_config()
     config.parallel_config.tensor_parallel_size = tp
     config.parallel_config.decode_context_parallel_size = dcp
-    with pytest.raises(ValueError, match="matching TP4/DCP4 or TP8/DCP8"):
-        _validate_kimi_k31_bf16_dcp(config)
+    config.speculative_config.draft_tensor_parallel_size = tp
+    if (tp, dcp) in ((4, 4), (8, 8)):
+        assert _validate_kimi_k31_bf16_dcp(config)
+        _validate_draft_decode_context_parallel_config(config)
+        assert config.parallel_config.decode_context_parallel_size == dcp
+    else:
+        with pytest.raises(ValueError, match="matching TP4/DCP4 or TP8/DCP8"):
+            _validate_kimi_k31_bf16_dcp(config)
 
 
 @pytest.mark.parametrize("draft_eager", [None, False])

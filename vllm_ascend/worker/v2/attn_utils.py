@@ -390,9 +390,6 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
     if uses_kimi_gqa_draft(vllm_config):
         draft_names = [name for name, layer in attn_layers.items() if getattr(layer, "is_kimi_gqa_draft", False)]
         kv_cache_spec = mark_kimi_gqa_draft_specs(vllm_config, kv_cache_spec, draft_names)
-        attention_layer_names = [
-            name for name in attention_layer_names if not is_kimi_gqa_draft_spec(kv_cache_spec[name])
-        ]
 
     if mamba_specs:
         if any(isinstance(spec, AscendSFAIndexerCacheSpec) for spec in kv_cache_spec.values()):
@@ -461,8 +458,6 @@ def mark_kimi_gqa_draft_specs(
     )
     for name in draft_layer_names:
         spec = kv_cache_specs[name]
-        if is_kimi_gqa_draft_spec(spec):
-            continue
         if type(spec) is FullAttentionSpec and spec.sliding_window is not None:
             draft_spec_type = AscendGQADraftSlidingWindowSpec
         elif type(spec) is FullAttentionSpec:
@@ -483,8 +478,6 @@ def mark_kimi_gqa_draft_specs(
             # A draft page consumes a whole ID in the much wider target/KDA
             # pool. Group several native FIA pages under one scheduler ID.
             manager_block = vllm_config.cache_config.block_size
-            if not getattr(vllm_config, "use_v2_model_runner", False):
-                manager_block = transfer.get_from_extra_config("dspark_swa_block_size", manager_block)
             if type(manager_block) is not int or manager_block <= 0 or manager_block % spec.block_size:
                 raise ValueError(f"dspark_swa_block_size must be a positive multiple of {spec.block_size}.")
             spec = replace(spec, block_size=manager_block, page_size_padded=None)
@@ -508,9 +501,6 @@ def mark_kimi_gqa_draft_specs(
         ),
     )
     return marked
-
-
-mark_kimi_k31_gqa_draft_specs = mark_kimi_gqa_draft_specs
 
 
 def _get_parallel_config_for_attn_metadata(attn_groups: list[list[AttentionGroup]]) -> ParallelConfig | None:
@@ -1737,7 +1727,7 @@ def _reshape_kv_cache_v2(
 
             kv_cache_spec = layer_kv_cache_spec[layer_name]
 
-            if isinstance(kv_cache_spec, (AscendGQADraftFullAttentionSpec, AscendGQADraftSlidingWindowSpec)):
+            if is_kimi_gqa_draft_spec(kv_cache_spec):
                 # Paired plans retain consecutive K/V planes, including
                 # when SWA overlays two native target indexer slots.
                 raw_cache = kv_cache_raw_tensors[layer_name]

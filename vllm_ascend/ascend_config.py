@@ -53,22 +53,21 @@ def is_mega_moe_supported() -> bool:
     return _MEGA_MOE_SUPPORTED
 
 
+_KIMI_MEGAMOE_ARCHITECTURES = (
+    "KimiK3ForCausalLM",
+    "KimiLinearForCausalLM",
+    "KimiK3ForConditionalGeneration",
+    "KimiK31ForConditionalGeneration",
+)
+
+
 def _supports_kimi_megamoe_overlap(vllm_config: VllmConfig) -> bool:
     """Kimi's SP shared executor joins collectives after routed finalize."""
     architectures = getattr(vllm_config.model_config, "architectures", None) or []
     return (
         is_mega_moe_supported()
         and get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP)
-        and any(
-            name
-            in (
-                "KimiK3ForCausalLM",
-                "KimiLinearForCausalLM",
-                "KimiK3ForConditionalGeneration",
-                "KimiK31ForConditionalGeneration",
-            )
-            for name in architectures
-        )
+        and any(name in _KIMI_MEGAMOE_ARCHITECTURES for name in architectures)
     )
 
 
@@ -589,9 +588,8 @@ class AscendConfig:
     # FULL graphs wait on descriptor-specific external events at consumers.
     # Default to overlap on A5 only; explicit settings override this policy.
     multistream_engram_overlap: bool = dataclasses.field(
-        default_factory=lambda: (
-            get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
-        )
+        default_factory=lambda: get_current_hardware_profile().device_adaptor_family
+        == DeviceAdaptorFamily.FP8_OPTIMIZED
     )
     enable_prefill_mc2: bool = False
     enable_multi_streams: bool = False
@@ -1201,16 +1199,7 @@ class AscendConfig:
     def _is_a5_megamoe_supported_by_config(vllm_config) -> bool:
         model_architectures = getattr(vllm_config.model_config, "architectures", None) or []
         is_minimax_m3 = any(architecture.startswith("MiniMaxM3") for architecture in model_architectures)
-        is_kimi_k3 = any(
-            architecture
-            in (
-                "KimiK3ForCausalLM",
-                "KimiLinearForCausalLM",
-                "KimiK3ForConditionalGeneration",
-                "KimiK31ForConditionalGeneration",
-            )
-            for architecture in model_architectures
-        )
+        is_kimi_k3 = any(architecture in _KIMI_MEGAMOE_ARCHITECTURES for architecture in model_architectures)
         hf_text_config = vllm_config.model_config.hf_text_config
         # K3 projects the residual stream before the routed FFN. Other models
         # retain the existing hidden-size lookup and supported dimensions.

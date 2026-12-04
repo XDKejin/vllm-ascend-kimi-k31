@@ -245,7 +245,7 @@ def test_gqa_dspark_uses_private_contiguous_kv_planes(vllm_config, monkeypatch, 
     # Native GQA specs arrive untagged in the v0.30 runner.
     draft_name = "draft.model.layers.93.self_attn.attn"
     specs[draft_name] = spec
-    marked = attn_utils.mark_kimi_k31_gqa_draft_specs(vllm_config, specs, [draft_name])
+    marked = attn_utils.mark_kimi_gqa_draft_specs(vllm_config, specs, [draft_name])
     assert specs == {**target_specs, draft_name: spec}
     assert isinstance(marked[draft_name], draft_spec_type)
     assert marked[draft_name].sliding_window == spec.sliding_window
@@ -287,22 +287,27 @@ def test_kimi_k31_gqa_draft_spec_rejects_context_parallelism(vllm_config):
         block_size=BLOCK_SIZE, num_kv_heads=2, head_size=64, dtype=torch.bfloat16, sliding_window=2048
     )
     with pytest.raises(ValueError, match="requires PCP=1"):
-        attn_utils.mark_kimi_k31_gqa_draft_specs(vllm_config, {"draft": spec}, ["draft"])
+        attn_utils.mark_kimi_gqa_draft_specs(vllm_config, {"draft": spec}, ["draft"])
 
 
 @pytest.mark.parametrize(
-    ("connector", "cache_dtype", "override", "expected"),
+    "model_type,connector,cache_dtype,block,override,expected",
     [
-        (None, "auto", None, 128),
-        ("OtherConnector", "auto", None, 128),
-        ("MooncakeConnectorV2", "int8", None, 128),
-        ("MooncakePullConnector", "auto", 384, 384),
-        ("MooncakeConnectorV2", "auto", 0, None),
-        ("MooncakeConnectorV2", "auto", 129, None),
-        ("MooncakeConnectorV2", "auto", "768", None),
+        ("kimi_k31", None, "auto", 768, None, 128),
+        ("kimi_k31", "OtherConnector", "auto", 768, None, 128),
+        ("kimi_k31", "MooncakeConnectorV2", "int8", 896, 1792, 128),
+        ("kimi_k31", "MooncakePullConnector", "auto", 768, 384, 768),
+        ("kimi_k31", "MooncakeConnectorV2", "auto", 896, 1792, 896),
+        ("kimi_k31", "MooncakeConnectorV2", "auto", 0, None, None),
+        ("kimi_k31", "MooncakeConnectorV2", "auto", 129, None, None),
+        ("kimi_k3", "MooncakeConnectorV2", "auto", 896, 1792, 896),
+        ("kimi_k3", "MooncakeConnectorV2", "int8", 896, 1792, 896),
+        ("kimi_k3", None, "auto", 768, None, 768),
     ],
 )
-def test_gqa_dspark_swa_page_selection(vllm_config, connector, cache_dtype, override, expected):
+def test_gqa_dspark_swa_page_selection(vllm_config, model_type, connector, cache_dtype, block, override, expected):
+    vllm_config.use_v2_model_runner = True
+    vllm_config.model_config.hf_config.model_type = model_type
     vllm_config.parallel_config.prefill_context_parallel_size = 1
     options = {"dspark_swa_block_size": override}
     vllm_config.kv_transfer_config = (
@@ -310,32 +315,14 @@ def test_gqa_dspark_swa_page_selection(vllm_config, connector, cache_dtype, over
     )
     vllm_config.model_config.dtype = torch.bfloat16
     vllm_config.cache_config.cache_dtype = cache_dtype
-    vllm_config.cache_config.block_size = 768
+    vllm_config.cache_config.block_size = block
     spec = SlidingWindowSpec(block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16, sliding_window=2048)
     if expected is None:
         with pytest.raises(ValueError, match="positive multiple of 128"):
-            attn_utils.mark_kimi_k31_gqa_draft_specs(vllm_config, {"draft": spec}, ["draft"])
+            attn_utils.mark_kimi_gqa_draft_specs(vllm_config, {"draft": spec}, ["draft"])
     else:
-        marked = attn_utils.mark_kimi_k31_gqa_draft_specs(vllm_config, {"draft": spec}, ["draft"])
+        marked = attn_utils.mark_kimi_gqa_draft_specs(vllm_config, {"draft": spec}, ["draft"])
         assert marked["draft"].block_size == expected
-
-
-@pytest.mark.parametrize("model_type", ["kimi_k3", "kimi_k31"])
-@pytest.mark.parametrize("cache_dtype", ["auto", "int8"])
-def test_v2_gqa_draft_uses_configured_cache_block(vllm_config, model_type, cache_dtype):
-    vllm_config.use_v2_model_runner = True
-    vllm_config.model_config.hf_config.model_type = model_type
-    vllm_config.model_config.dtype = torch.bfloat16
-    vllm_config.parallel_config.prefill_context_parallel_size = 1
-    vllm_config.cache_config.cache_dtype = cache_dtype
-    vllm_config.cache_config.block_size = 896
-    vllm_config.kv_transfer_config = SimpleNamespace(
-        kv_connector="MooncakeConnectorV2", get_from_extra_config={"dspark_swa_block_size": 1792}.get
-    )
-    spec = SlidingWindowSpec(block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16, sliding_window=2048)
-    marked = attn_utils.mark_kimi_gqa_draft_specs(vllm_config, {"draft": spec}, ["draft"])
-    expected = 896 if model_type == "kimi_k3" or cache_dtype == "auto" else 128
-    assert marked["draft"].block_size == expected
 
 
 @pytest.mark.parametrize("scale_dtype", [torch.float16, torch.float32])
